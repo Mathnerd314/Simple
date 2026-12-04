@@ -542,6 +542,7 @@ public class Encoding implements com.seaofnodes.isa.CodeSink {
     // emulators to pick up on.
     public static int SENTINEL_CALLOC = -4;
     public static int SENTINEL_WRITE  = -8;
+    public static int SENTINEL_FREE   = -12; // FreeNode: libc free
 
     int externalAddress(String name) {
         Integer address=_externalAddresses.get(name);
@@ -549,6 +550,7 @@ public class Encoding implements com.seaofnodes.isa.CodeSink {
         return switch(name) {
         case "calloc" -> SENTINEL_CALLOC;
         case "write" -> SENTINEL_WRITE;
+        case "free" -> SENTINEL_FREE;
         default -> throw new IllegalArgumentException("Unresolved external function '"+name+"'");
         };
     }
