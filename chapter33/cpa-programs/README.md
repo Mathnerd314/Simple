@@ -113,12 +113,24 @@ counts, and not printed to stdout (TicTacToe mode 1 after:
 2,497 lines, 51 of 184 functions, 102 frees). The flag does not
 change any decision, count, totality verdict, or Eval2 result.
 
-**Known finding the scheduled listing exposes:** a FreeNode has
-no memory dependence to a later load of the freed object, so
-the scheduler can sink that load past the free (phiuse L252:
-`free(b)` schedules before `t266 = b->n`), and in factory the
-free of the first `make_noInline` result schedules before
-`read_noInline(first)` reads it through the field. Eval2 frees
-are no-ops so results stay correct; native code would be
-use-after-free. The graph-level totality checker does not model
-scheduling motion.
+**Scheduled-order check (always on):** after Eval2 the driver
+schedules the transformed graph and checks that no recorded use
+of a site schedules after that site's free on a path through
+the free (`scheduled-order check: N violation(s)`; separate
+verdict, not folded into totality, because scheduling mutates
+the IR and can only run once, on the final graph). This caught
+a real bug the graph-level totality checker cannot see: memory
+is sliced by alias, a load consumes a precise slice while the
+free consumed a bulk MemPhi, so the load had no anti-dependence
+on the free and GlobalCodeMotion sank it into the after-free
+block (phiuse L252 `free(b)` before `t266 = b->n`). The pass
+now threads each free into the memory chain: its mem input is
+a MemJoin aggregating the edge mem with the alias slices of
+the uses it follows, making it a writer of those slices.
+Factory additionally needed the value frontier to count
+memory-mediated uses (store to a static, load back, read), so
+both frees now land after both reads. The check is per site,
+not per instance, so factory_local reports 1 false positive
+(the second read is the other instance); TicTacToe still
+reports violations, mostly factory-value fallback frees whose
+uses are other instances -- see try2-port-notes.md.

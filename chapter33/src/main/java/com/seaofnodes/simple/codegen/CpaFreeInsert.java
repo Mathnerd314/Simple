@@ -420,6 +420,7 @@ public final class CpaFreeInsert {
         long tCollect = System.currentTimeMillis()-t0;
         t0 = System.currentTimeMillis();
         e.insertAll();
+        e.threadFreeMem();
         CpaGraphDot.Capture graphAfter = graph
             ? CpaGraphDot.capture(code, "after free insertion (mode " + mode + ")") : null;
         long tInsert = System.currentTimeMillis()-t0;
@@ -784,6 +785,165 @@ public final class CpaFreeInsert {
                     + " frontierEdges=" + d.frontier.size()
                     + " ms=" + (System.currentTimeMillis()-t0) + " " + Stats.summary());
         }
+    }
+
+    /** Thread each inserted free into the memory chain of the uses
+     *  it follows -- the anti-dependence half of free placement.
+     *
+     *  <p>Insertion gives the free a mem input M (the edge mem) and
+     *  rewires downstream uses of M to its mem output (rewireMem,
+     *  with the 76a4ca49 dominance guard). That orders the free
+     *  against consumers of M, but memory in this IR is sliced by
+     *  alias: a load of Box.n consumes a precise slice (Join#3),
+     *  while the edge mem is typically a bulk MemPhi of a different
+     *  slice. The free is then not a writer of the load's slice, so
+     *  the load has no anti-dependence on it (MemOpNode.antiDeps
+     *  only finds writers consuming the load's mem), and
+     *  GlobalCodeMotion sinks the load into the after-free block --
+     *  its Phi use-block follows the spliced Region input there.
+     *  phiuse: free(b) in L252, t266=b->n in L377. Native code
+     *  would be use-after-free; the totality checker cannot see it
+     *  (CpaSchedCheck now can).
+     *
+     *  <p>Fix: the free's mem input becomes a MemJoin aggregating
+     *  M (bulk, input 1) with the alias slices of the site's uses
+     *  that execute before it -- a Load's mem slice, a Store's own
+     *  mem output -- for uses whose block dominates the free's
+     *  block (so the use runs on every path to the free, and the
+     *  slice value is available there; the slice's def block must
+     *  also dominate, the placeable() condition). The free is then
+     *  a writer consuming each such slice: antiDeps(load) includes
+     *  it, GCM raises the load's placement to the free's block, and
+     *  within the block the free (a CFGNode) schedules last. A
+     *  normal call gets this from the parser's bulk mem threading;
+     *  a spliced free must rebuild it per alias.
+     *
+     *  <p>Downstream rewiring is unchanged: memOut still replaces
+     *  M for the uses rewireMem already rewired, and the join is
+     *  only an input-side aggregate. Uses on sibling branches
+     *  (block does not dominate the free) are not aggregated --
+     *  their slice may not be defined on the free's path, the same
+     *  hazard the 76a4ca49 guard protects on the output side.
+     *  Call uses are not aggregated either: a call's mem is bulk,
+     *  and a frontier after the call already threads through its
+     *  mem output via memAtEdge. */
+    private void threadFreeMem() {
+        // Unique frees -> sites sharing them (shared-free dedup).
+        Map<FreeNode,List<SiteRecord>> byFree = new IdentityHashMap<>();
+        Map<FreeNode,List<InsertedFree>> recsOf = new IdentityHashMap<>();
+        for( SiteRecord rec : _sites )
+            for( InsertedFree f : rec.frees )
+                if( f.free!=null ) {
+                    byFree.computeIfAbsent(f.free, k -> new ArrayList<>()).add(rec);
+                    recsOf.computeIfAbsent(f.free, k -> new ArrayList<>()).add(f);
+                }
+        for( var e : byFree.entrySet() ) {
+            FreeNode free = e.getKey();
+            if( !(free.in(0) instanceof CFGNode fc) ) continue;
+            CFGNode fb = headOf(fc);
+            Node M = free.in(1);
+            if( fb==null || M==null ) continue;
+            // alias -> candidate slice mem values to aggregate.
+            Map<Integer,List<Node>> cand = new TreeMap<>();
+            Set<Node> loadSlices = Collections.newSetFromMap(new IdentityHashMap<>());
+            for( SiteRecord rec : e.getValue() ) {
+                for( Node u : _cpa.useNodes().getOrDefault(rec.site, Set.of()) ) {
+                    if( !(u instanceof MemOpNode mop) || mop._alias<=1 ) continue;
+                    Node slice = mop._isLoad ? mop.mem() : mop;
+                    if( slice==null || slice==M ) continue;
+                    CFGNode ub = useBlock(mop);
+                    if( ub==null || funOf(ub)!=funOf(fb) ) continue;
+                    if( !dominates(ub, fb) ) continue;
+                    CFGNode defS = defBlock(slice);
+                    if( defS==null || !dominatesOrEntry(defS, fb) ) continue;
+                    List<Node> l = cand.computeIfAbsent(mop._alias, k -> new ArrayList<>());
+                    if( !l.contains(slice) ) l.add(slice);
+                    if( mop._isLoad ) loadSlices.add(slice);
+                }
+            }
+            // One entry per alias in a MemJoin, so pick per alias
+            // the candidate that has every other candidate in its
+            // input ancestry: aggregating it makes the free a
+            // writer reachable from every candidate slice (phiuse
+            // alias 3: the load slice Join#3 already aggregates
+            // the constructor store, so it covers both; picking
+            // the store instead left the load with no anti-dep).
+            // When no candidate covers all, keep the one covering
+            // the most; ties prefer a load's slice over a store's
+            // output (the load is the use that sinks past the free;
+            // phiuse alias 3 has two distinct constructor stores,
+            // only one of them in the load slice's ancestry), then
+            // deepest def block. The uncovered remainder is what
+            // CpaSchedCheck then reports.
+            Map<Integer,Node> slices = new TreeMap<>();
+            for( var c : cand.entrySet() ) {
+                Node best = null; int bestCover = -1;
+                for( Node s : c.getValue() ) {
+                    int cover = 0;
+                    for( Node o : c.getValue() )
+                        if( o==s || sliceAncestryContains(s, o) ) cover++;
+                    CFGNode defS = defBlock(s), defB = best==null ? null : defBlock(best);
+                    boolean better = cover > bestCover
+                        || (cover==bestCover && loadSlices.contains(s)
+                            && !loadSlices.contains(best))
+                        || (cover==bestCover
+                            && loadSlices.contains(s)==loadSlices.contains(best)
+                            && defS!=null && defB!=null
+                            && defS.idepth() > defB.idepth());
+                    if( better ) { best = s; bestCover = cover; }
+                }
+                if( best!=null ) slices.put(c.getKey(), best);
+            }
+            if( System.getenv("CPA_DEBUG")!=null )
+                System.err.println("CPA_DEBUG threadFreeMem free#"+free._nid+" fb=L"+fb._nid
+                    +" M=#"+M._nid+" cand="+cand+" slices="+slices);
+            if( slices.isEmpty() ) continue;
+            MemJoinNode join = new MemJoinNode(free.in(0), M);
+            for( var s : slices.entrySet() ) join.alias(s.getKey(), s.getValue());
+            join.init();
+            free.setDef(1, join);
+            for( InsertedFree f : recsOf.get(free) )
+                f.detail += " memThreaded aliases=" + slices.keySet()
+                    + " join=#" + join._nid;
+        }
+    }
+
+    /** Block a memory use executes in. cfgOf() is wrong for a
+     *  load pinned only by its guard: its input BFS reaches Start
+     *  through the mem slice before it reaches the guard's branch
+     *  (phiuse LoadNode#266: cfgOf = Start#2, actual block the
+     *  True arm L252). Walk the pointer operand through
+     *  Guard/Construct/ReadOnly wrappers to its control first --
+     *  the same assignment CpaCListing.blockOf makes -- and fall
+     *  back to cfgOf. */
+    private CFGNode useBlock(MemOpNode mop) {
+        Node x = mop.ptr();
+        Set<Node> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        while( x!=null && seen.add(x) ) {
+            if( x.nIns()>0 && x.in(0) instanceof CFGNode c
+                    && !(c instanceof StartNode) ) return headOf(c);
+            x = (x instanceof GuardNode || x instanceof ConstructNode
+                 || x instanceof ReadOnlyNode) ? x.in(1) : null;
+        }
+        return cfgOf(mop);
+    }
+
+    /** Is `target` in the transitive input ancestry of mem value
+     *  `slice`? Bounded BFS over inputs (mem values aggregate
+     *  their predecessor versions as inputs: MemJoin entries,
+     *  MemPhi arms, store mem input). */
+    private boolean sliceAncestryContains(Node slice, Node target) {
+        Set<Node> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        Deque<Node> work = new ArrayDeque<>(List.of(slice));
+        int budget = 4000;
+        while( !work.isEmpty() && budget-- > 0 ) {
+            Node x = work.pop();
+            if( x==null || !seen.add(x) ) continue;
+            if( x==target ) return true;
+            for( int i=0; i<x.nIns(); i++ )
+                if( x.in(i)!=null ) work.add(x.in(i));
+        }
+        return false;
     }
 
     // ---- edge-CEGAR ambiguity detection ------------------------------
@@ -1431,7 +1591,7 @@ public final class CpaFreeInsert {
                 // free-before-use; leave it SKIPPED for the caller's
                 // own value to cover.
                 if( _refs.valueCrossFun.contains(v._nid)
-                    && mayUseForValue(v).values().stream().anyMatch(b -> b) ) {
+                    && mayUseForValue(v, null).values().stream().anyMatch(b -> b) ) {
                     rec.frees.add(new InsertedFree(d, null, null, "value#"+v._nid, "SKIPPED",
                         "value is used somewhere but has no frontier edge in this function; not freed here (cross-function placement needed)", null));
                     continue;
@@ -1805,9 +1965,36 @@ public final class CpaFreeInsert {
      *  and the frontier would be pushed past an earlier free. A Call
      *  use also counts at its CallEnd (the callee reads the argument
      *  during the call). */
-    private Map<CFGNode,Boolean> mayUseForValue(Node v) {
+    private Map<CFGNode,Boolean> mayUseForValue(Node v, FunNode memFun) {
         Stats.mayUseForValueCalls++;
         Set<CFGNode> useLocs = new HashSet<>();
+        // Memory-mediated uses (frontier computation only, when
+        // memFun is the value's function): the value can be stored
+        // into a field/static and loaded back as a DIFFERENT SSA
+        // value denoting the same object (factory: first=make();
+        // ... read(first) loads Test.first into a fresh value).
+        // Pure value-flow (flowsInto) misses those, so the
+        // frontier landed right after the store -- a free before
+        // the read call, caught by CpaSchedCheck. The site's
+        // recorded use nodes cover them: every use attributed to
+        // any site in v's points-to, in v's own function, is a use
+        // of the object v denotes. This can only push the frontier
+        // later (both factory values free after the second read),
+        // never earlier. The totality checker and the CEGAR guard
+        // pass memFun=null and keep the pure value-flow semantics
+        // their verdicts were calibrated against.
+        PointsTo.Points vp = memFun==null ? null
+            : _code._allocation._pointsTo.getPts(v);
+        if( vp!=null )
+            for( PointsTo.Site s : vp._sites )
+                for( Node u : _cpa.useNodes().getOrDefault(s, Set.of()) ) {
+                    if( u instanceof FreeNode ) continue;
+                    CFGNode at = cfgOf(u);
+                    if( at!=null && funOf(at)==memFun ) useLocs.add(at);
+                    if( u instanceof CallNode call && call.cend()!=null
+                            && funOf(call.cend())==memFun )
+                        useLocs.add(call.cend());
+                }
         for( Node n : _all ) {
             if( n instanceof FreeNode ) continue;
             boolean usesV = false;
@@ -1844,7 +2031,48 @@ public final class CpaFreeInsert {
      *  picks up separately). */
     private List<Edge> frontierForValue(Node v, FunNode vfun) {
         Stats.frontierForValueCalls++;
-        Map<CFGNode,Boolean> may = mayUseForValue(v);
+        // Memory-mediated extension guards (see mayUseForValue):
+        // only when the object cannot outlive vfun -- v does not
+        // flow into a Return of vfun, and no recorded use of its
+        // sites sits in a transitive caller of vfun (such a use
+        // runs after vfun returns; freeing at an in-function
+        // frontier would hand the caller a freed object, which is
+        // how the unguarded extension broke TicTacToe totality:
+        // 41 -> 117 counterexamples). Factory's clinit has no
+        // callers and returns no value, so it extends; TicTacToe
+        // buffer values keep the pure frontier.
+        boolean extend = vfun!=null && transitiveCallers(vfun).isEmpty()
+            && !valueEscapesViaReturn(v, vfun)
+            && !siteUsedInCallers(v, vfun);
+        List<Edge> pure = frontierEdges(v, vfun, mayUseForValue(v, null));
+        if( !extend ) return pure;
+        List<Edge> ext = frontierEdges(v, vfun, mayUseForValue(v, vfun));
+        return ext.isEmpty() ? pure : ext;
+    }
+
+    private boolean valueEscapesViaReturn(Node v, FunNode vfun) {
+        for( CFGNode c : _cfg )
+            if( c instanceof ReturnNode ret && funOf(c)==vfun
+                    && ret.in(2)!=null && flowsInto(v, ret.in(2)) )
+                return true;
+        return false;
+    }
+
+    private boolean siteUsedInCallers(Node v, FunNode vfun) {
+        Set<FunNode> callers = transitiveCallers(vfun);
+        if( callers.isEmpty() ) return false;
+        PointsTo.Points vp = _code._allocation._pointsTo.getPts(v);
+        if( vp==null ) return false;
+        for( PointsTo.Site s : vp._sites )
+            for( Node u : _cpa.useNodes().getOrDefault(s, Set.of()) ) {
+                CFGNode at = cfgOf(u);
+                if( at!=null && callers.contains(funOf(at)) ) return true;
+            }
+        return false;
+    }
+
+    private List<Edge> frontierEdges(Node v, FunNode vfun,
+                                     Map<CFGNode,Boolean> may) {
         // CEGAR: when this value was refined to cross-function
         // placement, its frontier may lie in its function's transitive
         // callers (the value escapes there via Return); otherwise the
@@ -2375,7 +2603,7 @@ public final class CpaFreeInsert {
     private final Map<Node,Map<CFGNode,Boolean>> _valueMayCache = new IdentityHashMap<>();
 
     private Map<CFGNode,Boolean> mayUseForValueCached(Node v) {
-        return _valueMayCache.computeIfAbsent(v, this::mayUseForValue);
+        return _valueMayCache.computeIfAbsent(v, x -> mayUseForValue(x, null));
     }
 
     /** tryAdvance, plus an alias entry for the ORIGINAL edge when the
@@ -3152,7 +3380,7 @@ public final class CpaFreeInsert {
                     + (leakBlock2 instanceof ReturnNode ? "Return#"+leakBlock2._nid : leakBlock2.getClass().getSimpleName()+"#"+leakBlock2._nid) + ")");
                 return;
             }
-            Map<CFGNode,Boolean> vmay = mayUseForValue(v);
+            Map<CFGNode,Boolean> vmay = mayUseForValue(v, null);
             for( InsertedFree f : vFrees ) {
                 if( f.afterBlock!=null && vmay.getOrDefault(f.afterBlock, false) ) {
                     // Name the use(s) reachable from the free's after-block.
