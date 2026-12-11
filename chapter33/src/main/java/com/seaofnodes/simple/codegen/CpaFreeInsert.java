@@ -96,6 +96,7 @@ public final class CpaFreeInsert {
         public String reclamationNote;
         public boolean factoryReturned;   // site is returned from a non-main function
         public final List<Node> callResultValues = new ArrayList<>(); // per-value frees (factory case)
+        public final List<Node> transferredValues = new ArrayList<>(); // call-result values that escape via Return (checker-verified)
         SiteRecord(CpaFree.Decision d, PointsTo.Site s) { decision=d; site=s; }
     }
 
@@ -118,7 +119,7 @@ public final class CpaFreeInsert {
         public final TotalityResult totality;
         public Object evalResult;
         public String evalError;
-        public int freeCount, heapSites, refinedSites, unsupportedSites, skippedSites;
+        public int freeCount, heapSites, refinedSites, unsupportedSites, skippedSites, transferredSites;
         RunResult(int mode, List<CpaFree.Decision> ds, List<SiteRecord> ss, TotalityResult t) {
             this.mode=mode; decisions=ds; sites=ss; totality=t;
         }
@@ -220,6 +221,7 @@ public final class CpaFreeInsert {
             case "INSERTED" -> r.heapSites++;
             case "REFINED" -> r.refinedSites++;
             case "UNSUPPORTED" -> r.unsupportedSites++;
+            case "TRANSFERRED" -> r.transferredSites++;
             default -> r.skippedSites++;
             }
         }
@@ -592,6 +594,15 @@ public final class CpaFreeInsert {
             }
             List<Edge> vedges = frontierForValue(v, site, vfun);
             if( vedges.isEmpty() ) {
+                if( valueEscapes(v, vfun) ) {
+                    // Transferred to the caller via Return: no free in
+                    // this function. (The caller's call-result value is
+                    // checked separately; freeing here would hand the
+                    // caller a freed pointer.)
+                    rec.frees.add(new InsertedFree(d, null, null, "value#"+v._nid, "SKIPPED",
+                        "value escapes via Return; freed on the caller's call-result value", null));
+                    continue;
+                }
                 // Never used in its function: free right after the call.
                 Node M = null;
                 if( vcfg instanceof CallEndNode cend ) {
@@ -609,9 +620,16 @@ public final class CpaFreeInsert {
                 for( Edge e : vedges ) insertOnEdge(rec, site, nnn, d, e.from(), e.to(), e.text(), v);
             }
         }
-        rec.status = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED")) ? "INSERTED" : "SKIPPED";
+        boolean anyInserted = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED"));
+        boolean allEscaped = !values.isEmpty()
+            && values.stream().allMatch(v -> rec.frees.stream().anyMatch(f ->
+                f.status.equals("SKIPPED") && f.edge.equals("value#"+v._nid)
+                && f.detail!=null && f.detail.startsWith("value escapes via Return")));
+        rec.status = anyInserted ? "INSERTED" : allEscaped ? "TRANSFERRED" : "SKIPPED";
         if( rec.status.equals("SKIPPED") && rec.reclamationNote==null )
             rec.reclamationNote = "all call-result values skipped (see per-value notes)";
+        if( rec.status.equals("TRANSFERRED") && rec.reclamationNote==null )
+            rec.reclamationNote = "all call-result values escape via Return; freed on caller values";
     }
 
     /** Mem output Proj (idx1) of a NewNode, creating it if absent. */
@@ -726,14 +744,40 @@ public final class CpaFreeInsert {
 
     /** Does value v flow into value w? v==w, or w is a Phi with an input
      *  v flows into. (SSA: a value reaches a use directly or through a
-     *  Phi; there are no copy nodes.) */
+     *  Phi; there are no copy nodes.) Iterative: the recursive form
+     *  overflows the stack on cyclic loop Phis (a Phi whose backedge
+     *  input leads back to itself). */
     private boolean flowsInto(Node v, Node w) {
         if( v==w ) return true;
-        if( w instanceof PhiNode phi ) {
-            for( int i=1; i<phi.nIns(); i++ )
-                if( phi.in(i)!=null && flowsInto(v, phi.in(i)) ) return true;
+        Set<Node> seen = new HashSet<>();
+        Deque<Node> work = new ArrayDeque<>(List.of(w));
+        while( !work.isEmpty() ) {
+            Node x = work.pop();
+            if( x==v ) return true;
+            if( !seen.add(x) ) continue;
+            if( x instanceof PhiNode phi )
+                for( int i=1; i<phi.nIns(); i++ )
+                    if( phi.in(i)!=null ) work.add(phi.in(i));
         }
         return false;
+    }
+
+    /** Execution block of a value: the block where it is computed.
+     *  Normally cfgOf(v) -- except a Proj of a CallEnd, whose cfgOf is
+     *  the CallEnd itself. For an ORIGINAL call that is right (the
+     *  CallEnd is connected to its call in _succ). For an INSERTED
+     *  FreeNode it is not: a FreeNode is a CallNode but not a CFGNode,
+     *  so _succ has no edge from the free's ctrl block into its
+     *  CallEnd, and the CallEnd dominates nothing -- so a mem value
+     *  that IS the output of an earlier free at the very same edge
+     *  wrongly fails the dominance check (42 TicTacToe edges). Resolve
+     *  a free's Proj through its CallEnd to the free's ctrl block,
+     *  which is where the value is computed for GCM purposes. */
+    private CFGNode defBlock(Node v) {
+        if( v instanceof ProjNode p && p.in(0) instanceof CallEndNode ce
+            && ce.in(0) instanceof FreeNode f && f.in(0) instanceof CFGNode c )
+            return headOf(c);
+        return cfgOf(v);
     }
 
     /** Pointer operand of a use of the site in block b, if any. A use
@@ -817,7 +861,12 @@ public final class CpaFreeInsert {
     }
 
     /** Frontier edges for one value v in function vfun: edges where
-     *  may-use(v) goes true -> false. */
+     *  may-use(v) goes true -> false. A Return that returns v (directly
+     *  or through a Phi) is NOT a frontier edge: the object escapes to
+     *  the caller, it is not dead. Freeing just before the Return would
+     *  hand the caller a freed pointer; the free belongs on the
+     *  caller's call-result value instead (which findCallResultValues
+     *  picks up separately). */
     private List<Edge> frontierForValue(Node v, PointsTo.Site site, FunNode vfun) {
         Stats.frontierForValueCalls++;
         Map<CFGNode,Boolean> may = mayUseForValue(v, site);
@@ -827,6 +876,7 @@ public final class CpaFreeInsert {
             boolean lastUse = true;
             for( CFGNode s : _succ.getOrDefault(c, List.of()) ) {
                 if( may.get(s) ) { lastUse = false; break; }
+                if( s instanceof ReturnNode ret && ret.in(2)!=null && flowsInto(v, ret.in(2)) ) continue;
                 if( funOf(s)==vfun ) out.add(new Edge(c, s, c._nid+"->"+s._nid));
             }
             if( lastUse && _succ.getOrDefault(c, List.of()).isEmpty() )
@@ -973,7 +1023,7 @@ public final class CpaFreeInsert {
         sb.append(" allocDomFree=").append(allocB!=null && fb!=null && dominates(allocB, fb));
         sb.append(" freeB=").append(fb==null?-1:fb._nid).append("(").append(fb==null?"?":fb.getClass().getSimpleName()).append(")");
         sb.append(" ptr=").append(ptr==null?-1:ptr._nid).append("(").append(ptr==null?"?":ptr.getClass().getSimpleName()).append(")");
-        CFGNode defP = ptr==null ? null : cfgOf(ptr);
+        CFGNode defP = ptr==null ? null : defBlock(ptr);
         sb.append(" ptrDefB=").append(defP==null?-1:defP._nid).append("(").append(defP==null?"?":defP.getClass().getSimpleName()).append(")");
         sb.append(" ptrDomFree=").append(defP!=null && fb!=null && dominatesOrEntry(defP, fb));
         if( ptr instanceof PhiNode phi ) {
@@ -986,7 +1036,7 @@ public final class CpaFreeInsert {
             sb.append("]");
         }
         sb.append(" mem=").append(mem==null?-1:mem._nid).append("(").append(mem==null?"?":mem.getClass().getSimpleName()).append(")");
-        CFGNode defM = mem==null ? null : cfgOf(mem);
+        CFGNode defM = mem==null ? null : defBlock(mem);
         sb.append(" memDefB=").append(defM==null?-1:defM._nid).append("(").append(defM==null?"?":defM.getClass().getSimpleName()).append(")");
         sb.append(" memDomFree=").append(defM!=null && fb!=null && dominatesOrEntry(defM, fb));
         // Candidate replacement pointers: Phis the ptr flows into, with
@@ -1026,8 +1076,8 @@ public final class CpaFreeInsert {
     private boolean placeable(SiteRecord rec, CpaFree.Decision d, String edgeText,
                               Node ptr, Node mem, Node ctrlNode, NewNode nnn) {
         CFGNode fb = ctrlNode instanceof CFGNode c ? headOf(c) : null;
-        CFGNode defP = ptr==null ? null : cfgOf(ptr);
-        CFGNode defM = mem==null ? null : cfgOf(mem);
+        CFGNode defP = ptr==null ? null : defBlock(ptr);
+        CFGNode defM = mem==null ? null : defBlock(mem);
         if( fb!=null && defP!=null && dominatesOrEntry(defP, fb)
             && (defM==null || dominatesOrEntry(defM, fb)) ) return true;
         domDiag(nnn, edgeText, ptr, mem, fb, rec.site);
@@ -1317,8 +1367,17 @@ public final class CpaFreeInsert {
     /** Totality for a factory-returned site, checked per call-result
      *  value: every path from the value's definition (the call) to its
      *  function's exit must pass through a free of THAT value. The
-     *  factory's own Return is a transfer, not a leak. */
+     *  factory's own Return is a transfer, not a leak: a path that
+     *  reaches a Return returning the value hands the object to the
+     *  caller, where the caller's own call-result value is checked
+     *  separately. Guard: if every value of the site transferred and
+     *  none was freed anywhere, the transfer chain never terminates
+     *  in a free -- fail rather than silently pass. (A cyclic transfer
+     *  chain, e.g. a recursive factory, would still slip past this
+     *  guard; that case is not present in TicTacToe/sys and is called
+     *  out in the port notes.) */
     private void checkFactorySite(SiteRecord rec, TotalityResult t, String label) {
+        List<Node> transferred = new ArrayList<>();
         for( Node v : rec.callResultValues ) {
             CFGNode defBlock = cfgOf(v);
             FunNode vfun = defBlock==null ? null : funOf(defBlock);
@@ -1334,9 +1393,19 @@ public final class CpaFreeInsert {
                     vFreeBlocks.add(headOf(cfgOf(f.free)));
                 }
             }
-            String leak = coverageLeak(defBlock, vFreeBlocks, Set.of(), rec.decision.site);
-            if( leak!=null ) {
-                t.fail(label, "LEAK: call-result value #"+v._nid+" reaches exit without a free ("+leak+")");
+            List<CFGNode> leaks = coverageLeakNodes(defBlock, vFreeBlocks, Set.of(), rec.decision.site);
+            if( !leaks.isEmpty() ) {
+                boolean allTransfer = leaks.stream().allMatch(b ->
+                    b instanceof ReturnNode ret && ret.in(2)!=null && flowsInto(v, ret.in(2)));
+                if( allTransfer ) {
+                    transferred.add(v);
+                    continue;
+                }
+                CFGNode leakBlock2 = leaks.stream().filter(b ->
+                    !(b instanceof ReturnNode ret && ret.in(2)!=null && flowsInto(v, ret.in(2))))
+                    .findFirst().orElse(leaks.get(0));
+                t.fail(label, "LEAK: call-result value #"+v._nid+" reaches exit without a free ("
+                    + (leakBlock2 instanceof ReturnNode ? "Return#"+leakBlock2._nid : leakBlock2.getClass().getSimpleName()+"#"+leakBlock2._nid) + ")");
                 return;
             }
             Map<CFGNode,Boolean> vmay = mayUseForValue(v, rec.site);
@@ -1353,28 +1422,62 @@ public final class CpaFreeInsert {
                 }
             }
         }
-        t.pass(label, "TOTAL ("+rec.status+", factory-returned, "+rec.callResultValues.size()+" call-result value(s) freed)");
+        rec.transferredValues.addAll(transferred);
+        boolean anyFreed = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED"));
+        if( !transferred.isEmpty() && !anyFreed ) {
+            t.fail(label, "LEAK: all call-result values transferred via Return, none freed anywhere (transfer chain never terminates in a free)");
+            return;
+        }
+        t.pass(label, "TOTAL ("+rec.status+", factory-returned, "+rec.callResultValues.size()+" call-result value(s)"
+            + (transferred.isEmpty() ? "" : ", "+transferred.size()+" transferred via Return") + ")");
+    }
+
+    /** Does call-result value v escape its function via a Return that
+     *  returns it (directly or through a Phi)? Used to tell a genuine
+     *  transfer apart from a value that is simply never used. */
+    private boolean valueEscapes(Node v, FunNode vfun) {
+        for( CFGNode c : _cfg ) {
+            if( c instanceof ReturnNode ret && funOf(ret)==vfun
+                && ret.in(2)!=null && flowsInto(v, ret.in(2)) ) return true;
+        }
+        return false;
     }
 
     /** BFS from the allocation block over the transformed CFG. A block
      *  containing a covering free/reclamation stops traversal; reaching
      *  an exit block (Return of the allocating function, Stop) is a leak.
-     *  Returns the leaking block's label, or null if covered. */
-    private String coverageLeak(CFGNode allocBlock, Set<CFGNode> freeBlocks,
-                                Set<CFGNode> reclaimBlocks, Node siteNode) {
+     *  Returns every leaking exit block (a Return/Stop reached without
+     *  passing a covering free), or an empty list if covered. */
+    private List<CFGNode> coverageLeakNodes(CFGNode allocBlock, Set<CFGNode> freeBlocks,
+                                            Set<CFGNode> reclaimBlocks, Node siteNode) {
         FunNode fun = funOf(allocBlock);
         Set<CFGNode> seen = new HashSet<>();
+        List<CFGNode> leaks = new ArrayList<>();
         Deque<CFGNode> work = new ArrayDeque<>(List.of(allocBlock));
         while( !work.isEmpty() ) {
             CFGNode b = work.pop();
             Stats.coverageVisits++;
             if( !seen.add(b) ) continue;
             if( freeBlocks.contains(b) || reclaimBlocks.contains(b) ) continue; // covered here
-            if( b instanceof ReturnNode && funOf(b)==fun ) return "Return#"+b._nid;
-            if( b instanceof StopNode || b instanceof StopCUNode ) return b.getClass().getSimpleName()+"#"+b._nid;
+            if( b instanceof ReturnNode && funOf(b)==fun ) { leaks.add(b); continue; }
+            if( b instanceof StopNode || b instanceof StopCUNode ) { leaks.add(b); continue; }
             for( CFGNode s : _succ.getOrDefault(b, List.of()) ) work.add(s);
         }
-        return null;
+        return leaks;
+    }
+
+    /** First leaking exit block, or null if covered. */
+    private CFGNode coverageLeakNode(CFGNode allocBlock, Set<CFGNode> freeBlocks,
+                                     Set<CFGNode> reclaimBlocks, Node siteNode) {
+        List<CFGNode> leaks = coverageLeakNodes(allocBlock, freeBlocks, reclaimBlocks, siteNode);
+        return leaks.isEmpty() ? null : leaks.get(0);
+    }
+
+    /** Same as coverageLeakNode, formatted as a label. */
+    private String coverageLeak(CFGNode allocBlock, Set<CFGNode> freeBlocks,
+                                Set<CFGNode> reclaimBlocks, Node siteNode) {
+        CFGNode b = coverageLeakNode(allocBlock, freeBlocks, reclaimBlocks, siteNode);
+        return b==null ? null : (b instanceof ReturnNode ? "Return#"+b._nid : b.getClass().getSimpleName()+"#"+b._nid);
     }
 
     /** DFS from a free's after-block: is another free of the same site
@@ -1448,7 +1551,8 @@ public final class CpaFreeInsert {
         }
         System.out.println("FreeNodes in graph: " + r.freeCount
             + " | heap+free sites: " + r.heapSites + " | refined: " + r.refinedSites
-            + " | unsupported: " + r.unsupportedSites + " | skipped: " + r.skippedSites);
+            + " | unsupported: " + r.unsupportedSites + " | skipped: " + r.skippedSites
+            + " | transferred: " + r.transferredSites);
         System.out.println("totality ok: " + r.totality.ok);
         for( String f : r.totality.failures ) System.out.println("  FAIL " + f);
         for( var e : r.totality.perSite.entrySet() )
