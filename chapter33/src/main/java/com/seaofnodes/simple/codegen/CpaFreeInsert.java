@@ -898,6 +898,40 @@ public final class CpaFreeInsert {
      *    the free's ctrl output as its ctrl input.
      *  - s==null ("from-&gt;end"): free at end of c's block, before its
      *    terminal Return. */
+    /** Like dominates(), but a def block with no function (the Start
+     *  node: the program-entry memory) is available everywhere, so it
+     *  dominates any in-function block. dominates() alone returns
+     *  false there because its reachability is intra-function. */
+    private boolean dominatesOrEntry(CFGNode dom, CFGNode sub) {
+        if( dom==null || sub==null ) return false;
+        if( funOf(dom)==null ) return true;
+        return dominates(dom, sub);
+    }
+
+    /** GCM requires every value a free uses to be defined in a block
+     *  that dominates the free's block. The may-use frontier does not
+     *  guarantee this: a frontier edge can sit in a branch the
+     *  allocation never reaches (e.g. the other arm of an If whose
+     *  true arm holds the uses), so the pointer -- or the mem value --
+     *  is not available there and GCM refuses to schedule the free:
+     *  _doSchedLate walks the idom chain past the def block to null
+     *  (NPE in better()). Such an edge is unplaceable, not merely
+     *  unproven: record it SKIPPED and return false. */
+    private boolean placeable(SiteRecord rec, CpaFree.Decision d, String edgeText,
+                              Node ptr, Node mem, Node ctrlNode) {
+        CFGNode fb = ctrlNode instanceof CFGNode c ? headOf(c) : null;
+        CFGNode defP = ptr==null ? null : cfgOf(ptr);
+        CFGNode defM = mem==null ? null : cfgOf(mem);
+        if( fb!=null && defP!=null && dominatesOrEntry(defP, fb)
+            && (defM==null || dominatesOrEntry(defM, fb)) ) return true;
+        rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
+            "free not placeable here: pointer/mem def does not dominate free block"
+            + " (free#" + (fb==null ? -1 : fb._nid)
+            + " ptrDef#" + (defP==null ? -1 : defP._nid)
+            + " memDef#" + (defM==null ? -1 : defM._nid) + ")", null));
+        return false;
+    }
+
     private void insertOnEdge(SiteRecord rec, PointsTo.Site site, NewNode nnn,
                               CpaFree.Decision d, CFGNode c, CFGNode s, String edgeText, Node ptr) {
         Stats.insertOnEdgeCalls++;
@@ -927,6 +961,7 @@ public final class CpaFreeInsert {
                 return;
             }
             M = term.in(1);
+            if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(B)) ) return;
             free = new FreeNode(nnn, ctrlFor(B), M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
@@ -942,6 +977,7 @@ public final class CpaFreeInsert {
                     "Region has no input equal to the edge source", null));
                 return;
             }
+            if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(B)) ) return;
             free = new FreeNode(nnn, ctrlFor(B), M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
@@ -959,6 +995,7 @@ public final class CpaFreeInsert {
         } else if( s.in(0)==c && c.blockHead() && !(c instanceof CallEndNode) ) {
             // A CallEnd is a blockHead but tuple-typed: it falls through
             // to the next branch, where the free goes after its CProj.
+            if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(c)) ) return;
             free = new FreeNode(nnn, ctrlFor(c), M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
@@ -971,12 +1008,19 @@ public final class CpaFreeInsert {
             // CallEnd is tuple-typed and cannot be a call's ctrl input);
             // T is the successor of that ctrl, and takes the free's ctrlOut.
             Node fc = ctrlFor(s);
+            // T is resolved BEFORE the free is created, so uctrl() can
+            // return an earlier free (chaining: the new free goes before
+            // it, its ctrl input is a genuine control edge) but never the
+            // new free itself. A CProj/CallEnd can never be T here: T's
+            // in(0) is fc, and fc is a CProj or s, never the tuple/call a
+            // projection or CallEnd is defined by.
             CFGNode T = ((CFGNode)fc).uctrl();
             if( T==null ) {
                 rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
                     "successor block has no control successor", null));
                 return;
             }
+            if( !placeable(rec, d, edgeText, ptr, M, fc) ) return;
             free = new FreeNode(nnn, fc, M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
@@ -1015,31 +1059,59 @@ public final class CpaFreeInsert {
                 "no block for value", null));
             return;
         }
+        // Successors are resolved BEFORE the free is created: once it is
+        // linked, a plain uctrl() can return the free itself as "the
+        // successor", and rewiring that closes a self-cycle (free ->
+        // ctrlOut -> CProj -> free). An earlier free as successor is
+        // fine -- rewiring its ctrl input chains the new free before it.
         CFGNode S0 = B.uctrl();
         if( S0==null ) {
             rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
                 "block has no control successor", null));
             return;
         }
-        FreeNode free = new FreeNode(nnn, ctrlFor(B), M, ptr).init();
+        Node freeCtrl = ctrlFor(B);
+        // S0 can be the very CProj that is the free's ctrl input: B is a
+        // CallEnd, whose unique control successor is its CProj 0, and
+        // ctrlFor(B) returns that CProj. S0.in(0) is then the projection's
+        // definition (the CallEnd), not a control edge from B -- rewiring
+        // it to ctrlOut destroys the projection and closes a ctrl cycle
+        // (free -> ctrlOut -> CProj -> free), which later blows up as a
+        // StackOverflowError in CFGNode.idepth during GCM. Advance past
+        // the CProj: the free executes after the call, and the block after
+        // the CProj is the free's true successor; its ctrl edge (which is
+        // S0) takes ctrlOut.
+        CFGNode succ = S0;
+        Node succCtrl = B;
+        if( succ == freeCtrl ) {
+            succ = S0.uctrl();
+            succCtrl = S0;
+            if( succ==null ) {
+                rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+                    "successor block has no control successor", null));
+                return;
+            }
+        }
+        if( !placeable(rec, d, label, ptr, M, freeCtrl) ) return;
+        FreeNode free = new FreeNode(nnn, freeCtrl, M, ptr).init();
         CallEndNode cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
         CProjNode ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
         ProjNode memOut = new ProjNode(cend, 1, ScopeNode.MEM0).init();
         boolean rewired = false;
-        if( S0 instanceof RegionNode r0 ) {
+        if( succ instanceof RegionNode r0 ) {
             for( int i=0; i<r0.nIns(); i++ )
-                if( r0.in(i)==B ) { r0.setDef(i, ctrlOut); rewired = true; }
-        } else if( S0.nIns()>0 && S0.in(0)==B ) {
-            S0.setDef(0, ctrlOut); rewired = true;
+                if( r0.in(i)==succCtrl ) { r0.setDef(i, ctrlOut); rewired = true; }
+        } else if( succ.nIns()>0 && succ.in(0)==succCtrl ) {
+            succ.setDef(0, ctrlOut); rewired = true;
         }
         if( !rewired ) {
             rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
                 "successor ctrl input is not the block", null));
             return;
         }
-        int nrew = rewireMem(M, memOut, headOf(S0), free);
+        int nrew = rewireMem(M, memOut, headOf(succ), free);
         rec.frees.add(new InsertedFree(d, free, ptr, label, "INSERTED",
-            "unused value; mem=#"+M._nid+" rewired "+nrew+" uses", headOf(S0)));
+            "unused value; mem=#"+M._nid+" rewired "+nrew+" uses", headOf(succ)));
     }
 
     // ---- totality checker --------------------------------------------
