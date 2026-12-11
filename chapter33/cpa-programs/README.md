@@ -4,6 +4,13 @@ Programs for the CPA free-insertion pass (`CpaFree` / `CpaFreeInsert`).
 Most are verbatim from Chapter33Test; `phiuse.smp` and
 `phiuse-oneif.smp` are the crafted Phi-predicate cases.
 
+The JUnit home for these cases is
+`chapter33/src/test/java/com/seaofnodes/simple/CpaFreeTest.java`,
+following Cliff's AllocationChoicesTest/AllocationSignaturesTest
+convention (inline source strings). This folder stays as-is for
+running the driver on files with the `graph`/`c` flags; the test
+class is the convention-following home, not a replacement.
+
 ## Build (from the repo root)
 
 `make` alone fails: the analysis classes (main) import `Eval2` (test),
@@ -131,3 +138,24 @@ not per instance, so factory_local reports 1 false positive
 (the second read is the other instance); TicTacToe still
 reports violations, mostly factory-value fallback frees whose
 uses are other instances -- see try2-port-notes.md.
+
+## Tests (CpaFreeTest)
+
+`make` cannot run it yet: `make build` in chapter33 fails compiling
+main, because the analysis classes (main) import `Eval2` (test) --
+the pre-existing wrinkle above, not the test class (importing the
+pass from test is the normal direction). Until the driver `main()`s
+move to test sources, the working command is build.sh plus a direct
+JUnitCore run (from the repo root):
+
+```sh
+chapter33/cpa-programs/build.sh
+javac -cp /tmp/son-try2:chapter33/lib/junit-4.12.jar -d /tmp/son-try2 \
+  chapter33/src/test/java/com/seaofnodes/simple/CpaFreeTest.java
+java -cp /tmp/son-try2:chapter33/lib/junit-4.12.jar:chapter33/lib/hamcrest-core-1.3.jar \
+  org.junit.runner.JUnitCore com.seaofnodes.simple.CpaFreeTest
+# OK (5 tests)
+```
+
+The Makefile's test groups wildcard `*Test.java`, so CpaFreeTest
+joins group 7 automatically once `make` can build main.
