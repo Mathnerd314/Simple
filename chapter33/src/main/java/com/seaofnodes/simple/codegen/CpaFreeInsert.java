@@ -148,6 +148,21 @@ public final class CpaFreeInsert {
          *  applied, rejected by reason); null when no phiJoin key
          *  was active this run. */
         public String phiJoinSummary;
+        /** Phi-predicate discovery (CEGAR phiPred): per-site
+         *  predicates found this run, keyed by site nid (see
+         *  CpaPhiPred). Discovery is informational for sites that
+         *  need no refinement -- the predicate is printed -- and
+         *  becomes a refinement key (Refinements.phiPred) only when
+         *  a skipped frontier edge classifies NOT_USE under it.
+         *  Null when no predicate was discovered this run. */
+        public Map<Integer,CpaPhiPred.PhiPredicate> phiPredicates;
+        public String phiPredSummary;
+        /** Phi-predicate refinement candidates this run: site nids
+         *  with a discovered predicate AND a SKIPPED frontier edge
+         *  classifying NOT_USE under it (see
+         *  discoverPhiPredicates). selectPhiPred turns these into
+         *  Refinements.phiPred keys. */
+        public Set<Integer> phiPredCandidates = Set.of();
         /** The CodeGen this result was computed on (the transformed
          *  graph), so the driver can TypeCheck/Eval2 the refined graph. */
         public CodeGen code;
@@ -206,6 +221,21 @@ public final class CpaFreeInsert {
     //    previous instance). Sound only when the retaining reference
     //    fields are never loaded from the site (checked at
     //    application time); see insertOldFree.
+    //  PHI_PRED (sites): a Phi at a join makes the may-use
+    //    ambiguous -- the object is used under guard X on one side
+    //    and guard Y on the other, so at the join the analysis
+    //    cannot tell whether it is the last use (Allan's example).
+    //    Refinement: discover the use predicate (the disjunction of
+    //    the branch guards under which a use is reachable from the
+    //    join; see CpaPhiPred), print it, and split the frontier
+    //    edges into USE (free after the last use downstream) vs
+    //    NOT_USE (free at the split point, with its mem supplied by
+    //    the downstream-consumer lookup, memAtEdge case 5). Selected
+    //    only when a SKIPPED frontier edge classifies NOT_USE under
+    //    the predicate -- the predicate must say no use can happen
+    //    through that edge. The mem lookup itself is gated on the
+    //    key; the predicate discovery is informational and runs
+    //    every iteration.
     //
     // Refinements never touch CpaFree's decisions: the analysis is
     // re-run identically each iteration, only the insertion's
@@ -234,9 +264,18 @@ public final class CpaFreeInsert {
          *  a free of the join Phi at the join's exit frontier edge
          *  (see applyPhiJoin). */
         public final Set<String> phiJoin = new HashSet<>();
+        /** Phi-predicate (CEGAR phiPred): site nids whose frontier
+         *  edges may use the downstream-consumer mem lookup
+         *  (memAtEdge case 5). Selected only when predicate discovery
+         *  (see CpaPhiPred) found a non-trivial use condition for the
+         *  site's join Phi AND at least one of the site's skipped
+         *  frontier edges classifies NOT_USE under it -- i.e. the
+         *  predicate says no use can happen through that edge, so the
+         *  free belongs at the split point. */
+        public final Set<Integer> phiPred = new HashSet<>();
         public boolean isEmpty() {
             return crossFun.isEmpty() && valueCrossFun.isEmpty()
-                && memEdges.isEmpty() && oldFree.isEmpty() && phiJoin.isEmpty();
+                && memEdges.isEmpty() && oldFree.isEmpty() && phiJoin.isEmpty() && phiPred.isEmpty();
         }
         /** Add all of `o`; true iff anything new was added. */
         public boolean addAll(Refinements o) {
@@ -246,11 +285,12 @@ public final class CpaFreeInsert {
             fresh |= memEdges.addAll(o.memEdges);
             fresh |= oldFree.addAll(o.oldFree);
             fresh |= phiJoin.addAll(o.phiJoin);
+            fresh |= phiPred.addAll(o.phiPred);
             return fresh;
         }
         @Override public String toString() {
             return "crossFun=" + crossFun + " valueCrossFun=" + valueCrossFun
-                + " memEdges=" + memEdges + " oldFree=" + oldFree + " phiJoin=" + phiJoin;
+                + " memEdges=" + memEdges + " oldFree=" + oldFree + " phiJoin=" + phiJoin + " phiPred=" + phiPred;
         }
     }
 
@@ -354,6 +394,9 @@ public final class CpaFreeInsert {
         // checkTotality() rebuilds _all/_cfg/_byNid, so the detector's
         // node table and _succ/_pred views must be read before it.
         CpaEdgeAmbiguity.AmbiguityReport ambiguity = e.detectAmbiguity();
+        // Phi-predicate discovery runs in the same window, for the
+        // same reason.
+        Map<Integer,CpaPhiPred.PhiPredicate> phiPreds = e.discoverPhiPredicates();
         t0 = System.currentTimeMillis();
         TotalityResult t = e.checkTotality();
         long tCheck = System.currentTimeMillis()-t0;
@@ -363,6 +406,9 @@ public final class CpaFreeInsert {
         r.ambiguity = ambiguity;
         r.memWalkUnblocked = e._memWalkUnblocked;
         r.phiJoinSummary = e.phiJoinSummary();
+        r.phiPredicates = phiPreds;
+        r.phiPredSummary = e.phiPredSummary(phiPreds);
+        r.phiPredCandidates = Set.copyOf(e._phiPredCandidates);
         r.freeCount = e.countFrees();
         for( SiteRecord s : e._sites ) {
             switch( s.status ) {
@@ -817,6 +863,114 @@ public final class CpaFreeInsert {
         if( _refs.phiJoin.isEmpty() && _phiJoinApplied==0 && _phiJoinRejected.isEmpty() ) return null;
         return "phiJoin: keys=" + _refs.phiJoin.size() + " applied=" + _phiJoinApplied
             + " rejected=" + _phiJoinRejected;
+    }
+
+    /** Phi-predicate discovery (CEGAR phiPred; CpaPhiPred). For each
+     *  site whose frontier has an edge whose live pointer flows
+     *  through a join Phi, discover the use predicate for that Phi
+     *  and record it, keyed by site nid. Discovery is informational
+     *  for sites that need no refinement -- the predicate is printed
+     *  in the run output -- and becomes a refinement candidate only
+     *  when a SKIPPED frontier edge of the site classifies NOT_USE
+     *  under the predicate (the predicate says no use can happen
+     *  through that edge, so the free belongs at the split point;
+     *  see selectPhiPred in runCegar). Runs on the pre-checkpoint
+     *  state (same window as detectAmbiguity): insertAll has run, so
+     *  the SKIPPED frees are visible, but checkTotality() has not
+     *  yet rebuilt _all/_cfg/_byNid. The candidate set is kept in
+     *  _phiPredCandidates for run() to attach to the RunResult. */
+    private final Set<Integer> _phiPredCandidates = new HashSet<>();
+
+    private Map<Integer,CpaPhiPred.PhiPredicate> discoverPhiPredicates() {
+        Map<Integer,CpaPhiPred.PhiPredicate> out = new LinkedHashMap<>();
+        CpaStmt st = _cpa.stmt();
+        if( st==null ) return out;
+        for( SiteRecord rec : _sites ) {
+            PointsTo.Site site = rec.site;
+            NewNode nnn = (NewNode)rec.decision.site;
+            List<String> edges = rec.decision.guardedFrontier.isEmpty()
+                ? rec.decision.frontier : rec.decision.guardedFrontier;
+            // Every join Phi of the site, not just the first: a site
+            // can flow through several joins (e.g. new#4891 on
+            // TicTacToe flows through Phi#14956 and through the
+            // ambiguous Phi#6381), and the ambiguous one is the one
+            // the split must be judged against. The first predicate
+            // is the one printed; all of them are candidate-checked.
+            List<CpaPhiPred.PhiPredicate> sitePreds = new ArrayList<>();
+            Set<Integer> seenPhis = new HashSet<>();
+            for( String edgeText : edges ) {
+                int arrow = edgeText.indexOf("->");
+                if( arrow < 0 ) continue;
+                Node fromN = _byNid.get(Integer.parseInt(edgeText.substring(0, arrow)));
+                if( !(fromN instanceof CFGNode from) ) continue;
+                String toS = edgeText.substring(arrow+2);
+                CFGNode to = toS.equals("end") ? null
+                    : (_byNid.get(Integer.parseInt(toS)) instanceof CFGNode t ? t : null);
+                if( to==null && !toS.equals("end") ) continue;
+                Node ptr = ptrForEdge(site, nnn, from, to);
+                if( ptr==null ) continue;
+                CpaEdgeAmbiguity.PhiInfo pi = joinPhiFor(ptr, site);
+                if( pi==null || pi.phi()==null || pi.join()==null ) continue;
+                if( !seenPhis.add(pi.phi()._nid) ) continue;
+                CpaPhiPred.PhiPredicate pred = CpaPhiPred.discover(st, site, pi.phi(), pi.join(), _succ);
+                if( pred!=null ) sitePreds.add(pred);
+            }
+            if( sitePreds.isEmpty() ) continue;
+            out.putIfAbsent(nnn._nid, sitePreds.get(0));
+            // Candidate? A SKIPPED frontier edge of this site that
+            // classifies NOT_USE under ANY of the site's predicates:
+            // the free belongs at the split point, and the
+            // downstream-consumer mem lookup (memAtEdge case 5)
+            // supplies its mem.
+            for( CpaPhiPred.PhiPredicate pred : sitePreds ) {
+                Map<CFGNode,Set<Set<Integer>>> pg = CpaPhiPred.pathGuards(pred.join(), _succ);
+                boolean found = false;
+                for( InsertedFree f : rec.frees ) {
+                    if( !f.status.equals("SKIPPED") || f.edge==null ) continue;
+                    int arrow = f.edge.indexOf("->");
+                    if( arrow < 0 ) continue;
+                    Node fromN = _byNid.get(Integer.parseInt(f.edge.substring(0, arrow)));
+                    if( !(fromN instanceof CFGNode from) ) continue;
+                    String toS = f.edge.substring(arrow+2);
+                    CFGNode to = toS.equals("end") ? null
+                        : (_byNid.get(Integer.parseInt(toS)) instanceof CFGNode t ? t : null);
+                    if( to==null && !toS.equals("end") ) continue;
+                    Set<Set<Integer>> eg = CpaPhiPred.edgeGuards(pg, from, to);
+                    if( CpaPhiPred.classify(st, pred, eg)==CpaPhiPred.EdgeClass.NOT_USE ) {
+                        _phiPredCandidates.add(nnn._nid);
+                        found = true;
+                        break;
+                    }
+                }
+                if( found ) break;
+            }
+        }
+        return out;
+    }
+
+    /** One-line per-run phiPred accounting; null when no predicate
+     *  was discovered. Prints the discovered predicate(s) verbatim:
+     *  Allan wants to SEE the predicate CEGAR figured out, not just
+     *  its effect. Capped: at most 5 predicates, 3 disjuncts each --
+     *  TicTacToe discovers dozens of long DNFs, and printing them
+     *  all floods the run output (one uncapped run printed 136KB).
+     *  The candidate count (sites with a SKIPPED edge classifying
+     *  NOT_USE) is always printed in full. */
+    private String phiPredSummary(Map<Integer,CpaPhiPred.PhiPredicate> preds) {
+        if( preds==null || preds.isEmpty() ) return null;
+        StringBuilder sb = new StringBuilder("phiPred: " + preds.size() + " predicate(s), "
+            + _phiPredCandidates.size() + " candidate(s)");
+        int shown = 0;
+        for( var e : preds.entrySet() ) {
+            if( shown>=5 ) break;
+            shown++;
+            CpaPhiPred.PhiPredicate p = e.getValue();
+            sb.append(" new#").append(e.getKey()).append(" Phi#").append(p.phi()._nid)
+              .append(" @Region#").append(p.join()._nid)
+              .append(" [").append(p.format(_byNid, 3)).append("]");
+        }
+        if( preds.size() > shown ) sb.append(" ... and " + (preds.size()-shown) + " more");
+        return sb.toString();
     }
 
     /** May-use of a site at a block, guarded where available, plain
@@ -1950,7 +2104,86 @@ public final class CpaFreeInsert {
                     return null;
             }
         }
-        return m;
+        if( m!=null ) return m;
+        // 5. Phi-predicate (CEGAR phiPred): the mem flowing on this
+        //    path -- the first mem value consumed downstream of the
+        //    edge. Case 4 fails when the predecessor block has two mem
+        //    sinks that do not consume each other (the Phi case: a
+        //    Store on the $mem partition and a MemPhi merging the
+        //    b-stores in the join block), so "the" end mem is
+        //    ambiguous between partitions. The downstream lookup
+        //    resolves it per edge: the mem the successor chain
+        //    actually consumes on this path. Gated on the phiPred
+        //    refinement key for this site (see CpaPhiPred): the
+        //    predicate must say no use can happen through this edge
+        //    (NOT_USE) for the free to belong here at all.
+        //    placeable() stays the guard that the value dominates
+        //    the free's block.
+        if( edgeKey!=null && _refs.phiPred.contains(siteNidOf(edgeKey)) )
+            return memDownstream(s, c);
+        return null;
+    }
+
+    /** Site nid from an edge key "siteNid:edgeText", or -1. */
+    private static int siteNidOf(String edgeKey) {
+        int colon = edgeKey.indexOf(':');
+        if( colon < 0 ) return -1;
+        try { return Integer.parseInt(edgeKey.substring(0, colon)); }
+        catch( NumberFormatException e ) { return -1; }
+    }
+
+    /** The first mem value consumed downstream of edge (c,s): walk
+     *  forward from s through CProj nodes to a Region; at a Region
+     *  take the MemPhi input carried on the edge that brought us
+     *  there, else the mem input of the first mem-using node in the
+     *  Region's block; at any other block head take the first
+     *  mem-using node's mem input. Bounded (depth 8); null when the
+     *  walk finds no mem consumer. This is the per-edge answer to
+     *  the two-partition ambiguity of case 4: the mem the successor
+     *  chain actually consumes on THIS path, not "the" end mem of
+     *  the predecessor block. */
+    private Node memDownstream(CFGNode s, CFGNode c) {
+        Set<CFGNode> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        CFGNode cur = s, prev = c;
+        for( int depth=0; depth<8 && cur!=null && seen.add(cur); depth++ ) {
+            if( cur instanceof RegionNode r ) {
+                for( Node o : new ArrayList<>(r._outputs) ) {
+                    if( o instanceof MemPhiNode phi ) {
+                        for( int i=1; i<phi.nIns(); i++ )
+                            if( r.in(i)==prev && phi.in(i)!=null ) return phi.in(i);
+                    }
+                }
+                // No MemPhi for this arm: first mem-using node in the block.
+                return firstMemInBlock(headOf(cur));
+            }
+            if( cur instanceof CallEndNode ce ) {
+                for( Node o : ce._outputs )
+                    if( o instanceof ProjNode p && p._idx==1 ) return p;
+                return null;
+            }
+            if( cur instanceof CProjNode ) {
+                List<CFGNode> nxt = _succ.getOrDefault(cur, List.of());
+                if( nxt.size()!=1 ) return null;
+                prev = cur; cur = nxt.get(0);
+                continue;
+            }
+            // Any other block head: first mem-using node in its block.
+            return firstMemInBlock(headOf(cur));
+        }
+        return null;
+    }
+
+    /** Mem input of the first mem-using data node in block head's
+     *  block (Load/Store/Call/Return), or null. */
+    private Node firstMemInBlock(CFGNode head) {
+        if( head==null ) return null;
+        for( Node o : new ArrayList<>(head._outputs) ) {
+            if( o instanceof LoadNode || o instanceof StoreNode || o instanceof CallNode || o instanceof ReturnNode ) {
+                Node m = o.in(1);
+                if( m!=null ) return m;
+            }
+        }
+        return null;
     }
 
     /** Rewire downstream uses of mem M to the free's mem output, on paths
@@ -3139,6 +3372,19 @@ public final class CpaFreeInsert {
         return refs;
     }
 
+    /** Phi-predicate refinements for a run: the candidate sites
+     *  (discovered predicate + a SKIPPED frontier edge classifying
+     *  NOT_USE under it) become phiPred keys for the next iteration,
+     *  enabling the downstream-consumer mem lookup (memAtEdge case 5)
+     *  on those sites' edges. No graph work here -- classification
+     *  happened inside the pass (discoverPhiPredicates), where the
+     *  CFG views are live. */
+    private static Refinements selectPhiPred(RunResult r) {
+        Refinements refs = new Refinements();
+        refs.phiPred.addAll(r.phiPredCandidates);
+        return refs;
+    }
+
     /** One CEGAR run: a fresh CodeGen per iteration (so node ids are
      *  stable and refinements keyed by nid stay valid), analysis +
      *  insertion + totality each time, refining on the failures (and,
@@ -3161,13 +3407,16 @@ public final class CpaFreeInsert {
             r.counterexamples = cexs;
             Refinements fresh = selectRefinements(cexs);
             Refinements edgeFresh = selectEdgeRefinements(r);
+            Refinements phiFresh = selectPhiPred(r);
             boolean added = acc.addAll(fresh);
             added |= acc.addAll(edgeFresh);
+            added |= acc.addAll(phiFresh);
             System.out.println("CEGAR mode " + mode + " iteration " + (iter+1) + ": totality false, "
                 + cexs.size() + " counterexample(s), fresh refinements: " + added + " " + fresh
-                + " edge: " + edgeFresh);
+                + " edge: " + edgeFresh + " phiPred: " + phiFresh);
             if( r.ambiguity!=null ) System.out.println("  " + r.ambiguity.summary());
             if( r.phiJoinSummary!=null ) System.out.println("  " + r.phiJoinSummary);
+            if( r.phiPredSummary!=null ) System.out.println("  " + r.phiPredSummary);
             if( !added ) {
                 System.out.println("CEGAR mode " + mode + ": no refinement applies to the remaining "
                     + cexs.size() + " failure(s); stopping.");
@@ -3271,6 +3520,7 @@ public final class CpaFreeInsert {
         if( r.ambiguity!=null ) {
             System.out.println(r.ambiguity.summary());
             if( r.phiJoinSummary!=null ) System.out.println(r.phiJoinSummary);
+            if( r.phiPredSummary!=null ) System.out.println(r.phiPredSummary);
             int shown = 0;
             for( CpaEdgeAmbiguity.AmbiguousEdge e : r.ambiguity.edges() ) {
                 if( shown>=60 ) break;
