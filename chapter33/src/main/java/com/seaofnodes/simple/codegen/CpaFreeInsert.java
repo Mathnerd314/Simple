@@ -1576,6 +1576,67 @@ public final class CpaFreeInsert {
         return false;
     }
 
+    /** The FIRST free in the chain feeding `cur`: walk back through
+     *  ctrlOut CProjs of inserted frees until one whose ctrl input is
+     *  `expected`. Returns it, or null. A second free at the same
+     *  point must chain BEFORE the first (its ctrl is `expected`, the
+     *  first free's ctrl becomes the new ctrlOut); rewiring the
+     *  successor to the new ctrlOut instead would bypass -- and
+     *  orphan -- the first free. Bounded; chains here are short. */
+    private FreeNode chainHead(Node cur, Node expected) {
+        for( int i=0; i<16 && cur instanceof CProjNode p
+             && p.in(0) instanceof CallEndNode ce
+             && ce.in(0) instanceof FreeNode f; i++ ) {
+            if( f.in(0)==expected ) return f;
+            cur = f.in(0);
+        }
+        return null;
+    }
+
+    /** The FreeNode whose ctrl input is `ctrl`, if one was already
+     *  inserted there (scans ctrl's outputs). */
+    private FreeNode firstFreeAfter(Node ctrl) {
+        for( Node o : ctrl._outputs )
+            if( o instanceof FreeNode f && f.in(0)==ctrl ) return f;
+        return null;
+    }
+
+    /** The ctrlOut CProj (idx 0) of a FreeNode's CallEnd, or null. */
+    private CProjNode ctrlOutOf(FreeNode f) {
+        for( Node o : f._outputs )
+            if( o instanceof CallEndNode ce )
+                for( Node p : ce._outputs )
+                    if( p instanceof CProjNode cp && cp._idx==0 ) return cp;
+        return null;
+    }
+
+    /** Control successor of `ctrl`, skipping over a chain of already
+     *  inserted frees (their ctrlOuts are not control edges out of
+     *  `ctrl` in the pass's _succ graph, so plain uctrl() returns
+     *  null once a free sits there). */
+    private CFGNode succPastFrees(Node ctrl) {
+        Node cur = ctrl;
+        for( int i=0; i<16; i++ ) {
+            FreeNode f = firstFreeAfter(cur);
+            if( f==null ) break;
+            CProjNode co = ctrlOutOf(f);
+            if( co==null ) return null;
+            cur = co;
+        }
+        return cur instanceof CFGNode c ? c.uctrl() : null;
+    }
+
+    /** Chain a new free (ctrlOut/memOut) before an earlier free `old`
+     *  (the head of the chain at this point): the old free's ctrl
+     *  becomes the new ctrlOut, and its mem input becomes the new
+     *  memOut when it consumed the same mem `m` (the old free executes
+     *  after the new one, so its memory state is post-new). The
+     *  successor keeps the old free's ctrlOut -- it is not rewired. */
+    private void chainBefore(FreeNode old, CProjNode ctrlOut, ProjNode memOut, Node m) {
+        old.setDef(0, ctrlOut);
+        if( old.nIns()>1 && old.in(1)==m ) old.setDef(1, memOut);
+    }
+
     private void insertOnEdge(SiteRecord rec, PointsTo.Site site, NewNode nnn,
                               CpaFree.Decision d, CFGNode c, CFGNode s, String edgeText, Node ptr) {
         Stats.insertOnEdgeCalls++;
@@ -1604,29 +1665,45 @@ public final class CpaFreeInsert {
                     "no terminal Return in block", null));
                 return;
             }
-            M = term.in(1);
+            // An earlier free may already sit at the end of B (its
+            // ctrlOut feeds the Return). Chain before it: the new free
+            // consumes the mem the old free consumed (term's mem is
+            // already the old free's memOut).
+            FreeNode chain = chainHead(term.in(0), ctrlFor(B));
+            M = chain!=null ? chain.in(1) : term.in(1);
             if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(B)) ) return;
             free = new FreeNode(nnn, ctrlFor(B), M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
             memOut = new ProjNode(cend, 1, ScopeNode.MEM0).init();
-            term.setDef(0, ctrlOut);
+            if( chain!=null ) chainBefore(chain, ctrlOut, memOut, M);
+            else term.setDef(0, ctrlOut);
             S = B; afterBlock = headOf((CFGNode)term);
         } else if( s instanceof RegionNode r ) {
             CFGNode B = c.blockHead() ? c : headOf(c);
-            int ridx = -1;
-            for( int i=0; i<r.nIns(); i++ ) if( r.in(i)==c ) { ridx = i; break; }
+            Node freeCtrl = ctrlFor(B);
+            int ridx = -1; FreeNode chain = null;
+            for( int i=0; i<r.nIns(); i++ ) {
+                if( r.in(i)==c ) { ridx = i; break; }
+                FreeNode ch = chainHead(r.in(i), freeCtrl);
+                if( ch!=null ) { ridx = i; chain = ch; break; }
+            }
             if( ridx<0 ) {
                 rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
                     "Region has no input equal to the edge source", null));
                 return;
             }
-            if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(B)) ) return;
-            free = new FreeNode(nnn, ctrlFor(B), M, ptr).init();
+            // Chained: the new free consumes the mem the old free
+            // consumed at this edge (the Region's MemPhi input is
+            // already the old free's memOut).
+            if( chain!=null ) M = chain.in(1);
+            if( !placeable(rec, d, edgeText, ptr, M, freeCtrl) ) return;
+            free = new FreeNode(nnn, freeCtrl, M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
             memOut = new ProjNode(cend, 1, ScopeNode.MEM0).init();
-            r.setDef(ridx, ctrlOut);
+            if( chain!=null ) chainBefore(chain, ctrlOut, memOut, M);
+            else r.setDef(ridx, ctrlOut);
             // The Region's own MemPhi inputs for this predecessor are the
             // edge's mem: they now flow through the free.
             for( Node o : new ArrayList<>(r._outputs) ) {
@@ -1636,17 +1713,23 @@ public final class CpaFreeInsert {
                 }
             }
             S = r; afterBlock = r;
-        } else if( s.in(0)==c && c.blockHead() && !(c instanceof CallEndNode) ) {
+        } else if( (s.in(0)==c || chainHead(s.in(0), ctrlFor(c))!=null)
+                   && c.blockHead() && !(c instanceof CallEndNode) ) {
             // A CallEnd is a blockHead but tuple-typed: it falls through
             // to the next branch, where the free goes after its CProj.
+            // s.in(0) may already be an earlier free's ctrlOut (its
+            // ctrl was ctrlFor(c)): chain before it.
+            FreeNode chain = chainHead(s.in(0), ctrlFor(c));
+            if( chain!=null ) M = chain.in(1);
             if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(c)) ) return;
             free = new FreeNode(nnn, ctrlFor(c), M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
             memOut = new ProjNode(cend, 1, ScopeNode.MEM0).init();
-            s.setDef(0, ctrlOut);
+            if( chain!=null ) chainBefore(chain, ctrlOut, memOut, M);
+            else s.setDef(0, ctrlOut);
             S = headOf(s); afterBlock = S;
-        } else if( s.in(0)==c ) {
+        } else if( s.in(0)==c || chainHead(s.in(0), ctrlFor(s))!=null ) {
             // If -> CProj or Call -> CallEnd: free at the start of s's block.
             // The free's ctrl is s, or s's CProj if s is a CallEnd (a
             // CallEnd is tuple-typed and cannot be a call's ctrl input);
@@ -1657,20 +1740,28 @@ public final class CpaFreeInsert {
             // it, its ctrl input is a genuine control edge) but never the
             // new free itself. A CProj/CallEnd can never be T here: T's
             // in(0) is fc, and fc is a CProj or s, never the tuple/call a
-            // projection or CallEnd is defined by.
-            CFGNode T = ((CFGNode)fc).uctrl();
+            // projection or CallEnd is defined by. When a free already
+            // sits between fc and T, succPastFrees walks past it -- and
+            // the chain is that free (firstFreeAfter(fc)), NOT one
+            // found from s.in(0): the first free's splice left the
+            // edge (c,s) itself untouched (s.in(0)==c still holds).
+            FreeNode chain = firstFreeAfter(fc);
+            if( chain==null ) chain = chainHead(s.in(0), fc);
+            CFGNode T = succPastFrees(fc);
             if( T==null ) {
                 rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
                     "successor block has no control successor", null));
                 return;
             }
+            if( chain!=null ) M = chain.in(1);
             if( !placeable(rec, d, edgeText, ptr, M, fc) ) return;
             free = new FreeNode(nnn, fc, M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
             memOut = new ProjNode(cend, 1, ScopeNode.MEM0).init();
             boolean rewired = false;
-            if( T instanceof RegionNode tr ) {
+            if( chain!=null ) { chainBefore(chain, ctrlOut, memOut, M); rewired = true; }
+            else if( T instanceof RegionNode tr ) {
                 for( int i=0; i<tr.nIns(); i++ )
                     if( tr.in(i)==fc ) { tr.setDef(i, ctrlOut); rewired = true; }
             } else if( T.nIns()>0 && T.in(0)==fc ) {
@@ -1695,7 +1786,9 @@ public final class CpaFreeInsert {
             // so the field must be loaded -- the caller holds no node
             // for the buffer).
             Node fc = ctrlFor(s);
-            CFGNode T = ((CFGNode)fc).uctrl();
+            // An earlier free may sit between fc and T: chain before it.
+            FreeNode chain = firstFreeAfter(fc);
+            CFGNode T = succPastFrees(fc);
             if( T==null ) {
                 rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
                     "successor block has no control successor", null));
@@ -1719,13 +1812,15 @@ public final class CpaFreeInsert {
                     "cross-function edge: no field of the returned object holds this site (needs field-load synthesis)", null));
                 return;
             }
+            if( chain!=null ) M = chain.in(1);
             if( !placeable(rec, d, edgeText, fieldPtr, M, fc) ) return;
             free = new FreeNode(nnn, fc, M, fieldPtr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
             memOut = new ProjNode(cend, 1, ScopeNode.MEM0).init();
             boolean rewired = false;
-            if( T instanceof RegionNode tr ) {
+            if( chain!=null ) { chainBefore(chain, ctrlOut, memOut, M); rewired = true; }
+            else if( T instanceof RegionNode tr ) {
                 for( int i=0; i<tr.nIns(); i++ )
                     if( tr.in(i)==fc ) { tr.setDef(i, ctrlOut); rewired = true; }
             } else if( T.nIns()>0 && T.in(0)==fc ) {
@@ -1768,13 +1863,24 @@ public final class CpaFreeInsert {
         // successor", and rewiring that closes a self-cycle (free ->
         // ctrlOut -> CProj -> free). An earlier free as successor is
         // fine -- rewiring its ctrl input chains the new free before it.
+        Node freeCtrl = ctrlFor(B);
         CFGNode S0 = B.uctrl();
+        FreeNode chain = null;
+        if( S0==null ) {
+            // An earlier free may sit between B and its successor (its
+            // ctrlOut feeds the successor, so B.uctrl() is null).
+            chain = firstFreeAfter(freeCtrl);
+            if( chain!=null ) S0 = succPastFrees(freeCtrl);
+        }
         if( S0==null ) {
             rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
                 "block has no control successor", null));
             return;
         }
-        Node freeCtrl = ctrlFor(B);
+        // Chained: the new free consumes the mem the old free consumed
+        // at this point (the successor's mem is already the old free's
+        // memOut).
+        if( chain!=null ) M = chain.in(1);
         // S0 can be the very CProj that is the free's ctrl input: B is a
         // CallEnd, whose unique control successor is its CProj 0, and
         // ctrlFor(B) returns that CProj. S0.in(0) is then the projection's
@@ -1802,7 +1908,8 @@ public final class CpaFreeInsert {
         CProjNode ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
         ProjNode memOut = new ProjNode(cend, 1, ScopeNode.MEM0).init();
         boolean rewired = false;
-        if( succ instanceof RegionNode r0 ) {
+        if( chain!=null ) { chainBefore(chain, ctrlOut, memOut, M); rewired = true; }
+        else if( succ instanceof RegionNode r0 ) {
             for( int i=0; i<r0.nIns(); i++ )
                 if( r0.in(i)==succCtrl ) { r0.setDef(i, ctrlOut); rewired = true; }
         } else if( succ.nIns()>0 && succ.in(0)==succCtrl ) {
