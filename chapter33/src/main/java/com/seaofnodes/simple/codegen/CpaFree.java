@@ -62,6 +62,13 @@ public final class CpaFree {
         public final Node site;          // the NewNode
         public final String type, kind, region, reason;
         public final List<String> frontier; // "fromNid->toNid" CFG edges
+        /** Predicate-guarded frontier (same format): edges where
+         *  GUARDED may-use goes true -&gt; false. Subset of
+         *  {@link #frontier} in the common case; edges pruned here are
+         *  ones whose only remaining uses sit behind a branch outcome
+         *  that already failed on the path to the edge. Set by decide()
+         *  after decideOne() returns. */
+        public List<String> guardedFrontier = List.of();
         public final int uses;
         public Decision(Node site, String type, String kind, String region,
                         String reason, List<String> frontier, int uses) {
@@ -83,12 +90,13 @@ public final class CpaFree {
     // analogues of "abstract states / worklist iterations" are the
     // fixpoint passes and the lattice size (|main CFG| x |FKey|).
     static final class Stats {
-        static long tCollect, tBuildCFG, tFieldFlow, tUses, tDecide;
+        static long tCollect, tBuildCFG, tFieldFlow, tUses, tDecide, tGuarded;
         static int nAll, nCfg, nMain, nSites, nStores, nLoops, nFKeys;
         static int ffIters, ffTransfers;      // field-flow fixpoint passes, transfer() calls
         static long ffTransferNs;             // time inside transfer()
         static int inLoopCalls, siteInLoopCalls;
         static int mayIters;                  // may-use fixpoint passes
+        static int guardedIters, guardedPrunedEdges, guardedExtraEdges; // guarded may-use fixpoint passes, frontier edges pruned vs plain, guarded edges not in plain (tripwire: must be 0)
         static int decideScans;               // decideOne/escapeReason full _all scans
         static boolean on() { return System.getenv("CPA_STATS")!=null; }
         static void print() {
@@ -101,13 +109,18 @@ public final class CpaFree {
             System.err.println("CPA_STATS fieldFlow iters=" + ffIters + " transfers=" + ffTransfers
                 + " transferMs=" + (ffTransferNs/1_000_000)
                 + " inLoopCalls=" + inLoopCalls + " siteInLoopCalls=" + siteInLoopCalls);
-            System.err.println("CPA_STATS mayUse iters=" + mayIters + " decideFullScans=" + decideScans);
+            System.err.println("CPA_STATS mayUse iters=" + mayIters + " guardedIters=" + guardedIters
+                + " guardedPrunedEdges=" + guardedPrunedEdges + " guardedExtraEdges=" + guardedExtraEdges
+                + " guardedMs=" + tGuarded + " decideFullScans=" + decideScans);
         }
     }
 
     // Results of the last analyze(), for the insertion pass and its checker.
     private List<Decision> _decisions;
     private Map<CFGNode,Set<PointsTo.Site>> _may;
+    /** Statement-level positions + predicate-guarded may-use (CpaStmt). */
+    private CpaStmt _stmt;
+    private Map<CFGNode,Set<PointsTo.Site>> _guardedMay;
 
     /** Run the analysis and keep it, so the insertion pass can reuse the may-use map. */
     public static CpaFree analyze(CodeGen code) {
@@ -121,6 +134,14 @@ public final class CpaFree {
     public Map<CFGNode,Set<PointsTo.Site>> mayUse() { return _may; }
     /** Field-flow-filtered uses from the last analyze(): site -> CFG nodes where it may be used. */
     public Map<PointsTo.Site,Set<CFGNode>> uses() { return _uses; }
+    /** Use NODES from the last analyze(): site -> data nodes that use it
+     *  (Load/Store/Call/Return/Phi/...). Statement-level positions are
+     *  computed from these. */
+    public Map<PointsTo.Site,Set<Node>> useNodes() { return _useNodes; }
+    /** Statement-level helper (positions, mem-after, guarded may-use). */
+    public CpaStmt stmt() { return _stmt; }
+    /** Guarded may-use map: CFG node -> sites with a satisfiable guard there. */
+    public Map<CFGNode,Set<PointsTo.Site>> guardedMayUse() { return _guardedMay; }
 
     // All nodes, CFG nodes, CFG successors/predecessors
     private final List<Node> _all = new ArrayList<>();
@@ -144,6 +165,8 @@ public final class CpaFree {
 
     // Uses: site -> CFG nodes where it may be used (after field-flow filtering)
     private final Map<PointsTo.Site,Set<CFGNode>> _uses = new IdentityHashMap<>();
+    // Uses: site -> data nodes that use it (statement positions)
+    private final Map<PointsTo.Site,Set<Node>> _useNodes = new IdentityHashMap<>();
     private final Map<PointsTo.Site,Integer> _useCount = new IdentityHashMap<>();
 
     private CpaFree(CodeGen code) { _code=code; _pts=code._allocation._pointsTo; }
@@ -166,6 +189,12 @@ public final class CpaFree {
         t0 = System.currentTimeMillis();
         computeUses();
         Stats.tUses = System.currentTimeMillis()-t0;
+        t0 = System.currentTimeMillis();
+        _stmt = new CpaStmt(_all, _cfg, _succ, _pred, _useNodes, _uses, this::cfgOf, this::inLoop);
+        _stmt.guardedMay(); // force the guarded fixpoint now (timed here)
+        _guardedMay = new IdentityHashMap<>();
+        for( CFGNode c : _cfg ) _guardedMay.put(c, _stmt.guardedMayAt(c));
+        Stats.tGuarded = System.currentTimeMillis()-t0;
         t0 = System.currentTimeMillis();
         _decisions = decide();
         Stats.tDecide = System.currentTimeMillis()-t0;
@@ -376,9 +405,10 @@ public final class CpaFree {
     }
 
     // ---------------------------------------------------------------
-    private void addUse(PointsTo.Site s, CFGNode at) {
+    private void addUse(PointsTo.Site s, CFGNode at, Node useNode) {
         if( at==null ) return;
         _uses.computeIfAbsent(s, k -> new HashSet<>()).add(at);
+        if( useNode!=null ) _useNodes.computeIfAbsent(s, k -> new HashSet<>()).add(useNode);
         _useCount.merge(s, 1, Integer::sum);
     }
 
@@ -390,12 +420,12 @@ public final class CpaFree {
             CFGNode at = cfgOf(n);
             if( n instanceof StoreNode st ) {
                 // A store uses its base and its stored value.
-                usePts(st.ptr(), at);
-                usePts(st.val(), at);
+                usePts(st.ptr(), at, st);
+                usePts(st.val(), at, st);
                 continue;
             }
             if( n instanceof ReturnNode ret ) {
-                usePts(ret.expr(), at);
+                usePts(ret.expr(), at, ret);
                 continue;
             }
             if( n instanceof CallNode call ) {
@@ -410,8 +440,8 @@ public final class CpaFree {
                 for( int i=0; i<call.nIns(); i++ ) {
                     Node a = call.in(i);
                     if( a!=null && a._type instanceof TypeMemPtr ) {
-                        usePts(a, at);
-                        if( cend!=null ) usePts(a, cend);
+                        usePts(a, at, call);
+                        if( cend!=null ) usePts(a, cend, call);
                     }
                 }
                 continue;
@@ -419,21 +449,21 @@ public final class CpaFree {
             if( n instanceof LoadNode load ) {
                 // Field load: base is used; the loaded value is the
                 // flow-sensitive field content at this point.
-                usePts(load.ptr(), at);
+                usePts(load.ptr(), at, load);
                 if( at!=null ) {
                     PointsTo.Points bases = _pts.getPts(load.ptr());
                     if( bases!=null )
                         for( PointsTo.Site base : bases._sites ) {
                             FVal v = fieldAt(at, base, load._name);
                             if( v!=null )
-                                for( PointsTo.Site s : v.sites ) addUse(s, at);
+                                for( PointsTo.Site s : v.sites ) addUse(s, at, load);
                         }
                 }
                 continue;
             }
             if( n instanceof PhiNode ) {
                 // Phi inputs are uses at the phi's region.
-                for( int i=1; i<n.nIns(); i++ ) usePts(n.in(i), at);
+                for( int i=1; i<n.nIns(); i++ ) usePts(n.in(i), at, n);
                 continue;
             }
             // Generic: a node whose points-to mentions a site uses it,
@@ -442,7 +472,7 @@ public final class CpaFree {
             if( n instanceof ProjNode p && p.in(0) instanceof NewNode ) continue;
             if( !inMainFun(n) && !(n instanceof CFGNode) ) continue;
             PointsTo.Points p = _pts.getPts(n);
-            if( p!=null ) for( PointsTo.Site s : p._sites ) addUse(s, at);
+            if( p!=null ) for( PointsTo.Site s : p._sites ) addUse(s, at, n);
         }
         // Callee field reads attributed to call sites: a call whose
         // reference argument's sites have fields reads those fields
@@ -463,8 +493,8 @@ public final class CpaFree {
                         String fname = s.type()._fields[fx]._fname;
                         FVal v = fieldAt(at, s, fname);
                         if( v!=null ) for( PointsTo.Site t : v.sites ) {
-                            addUse(t, at);
-                            if( cend!=null ) addUse(t, cend);
+                            addUse(t, at, call);
+                            if( cend!=null ) addUse(t, cend, call);
                         }
                     }
                 }
@@ -472,10 +502,10 @@ public final class CpaFree {
         }
     }
 
-    private void usePts(Node n, CFGNode at) {
+    private void usePts(Node n, CFGNode at, Node useNode) {
         if( n==null || at==null ) return;
         PointsTo.Points p = _pts.getPts(n);
-        if( p!=null ) for( PointsTo.Site s : p._sites ) addUse(s, at);
+        if( p!=null ) for( PointsTo.Site s : p._sites ) addUse(s, at, useNode);
     }
 
     // ---------------------------------------------------------------
@@ -508,18 +538,35 @@ public final class CpaFree {
             }
             String type = nnn._ts.str(); // try2: NewNode has no _deletable; .del()/[^] were removed
             // Frontier edges: may-use true here, false at the successor.
+            // NOTE: every may-false successor gets an edge. An earlier
+            // form broke out of the successor loop at the first may-true
+            // successor, which silently dropped genuine frontier edges
+            // that happened to follow a live successor in _succ order
+            // (the list was order-dependent and incomplete -- the
+            // guarded frontier exposed this: 306 edges were missing).
+            // A free on edge c->s1 executes only on paths taking s1,
+            // where no use remains; paths taking a live successor s2
+            // are unaffected. So all may-false successors are frontier.
             List<String> frontier = new ArrayList<>();
             for( CFGNode c : _cfg ) {
                 if( !may.get(c).contains(site) ) continue;
-                boolean lastUse = true;
                 for( CFGNode s : _succ.get(c) ) {
-                    if( may.get(s).contains(site) ) { lastUse = false; break; }
-                    frontier.add(c._nid + "->" + s._nid);
+                    if( !may.get(s).contains(site) ) frontier.add(c._nid + "->" + s._nid);
                 }
-                if( lastUse && _succ.get(c).isEmpty() ) frontier.add(c._nid + "->end");
+                if( _succ.get(c).isEmpty() ) frontier.add(c._nid + "->end");
             }
             int uses = _useCount.getOrDefault(site, 0);
-            out.add(decideOne(site, nnn, type, frontier, uses, may));
+            Decision dd = decideOne(site, nnn, type, frontier, uses, may);
+            // Predicate-guarded frontier, from the statement-level
+            // analysis: same edges minus ones whose only remaining uses
+            // sit behind a failed branch outcome. Kind/reason/uses are
+            // untouched -- only the frontier (the placement input) moves.
+            dd.guardedFrontier = _stmt.guardedFrontier(site);
+            Set<String> plain = new HashSet<>(frontier);
+            Set<String> guarded = new HashSet<>(dd.guardedFrontier);
+            for( String e : plain ) if( !guarded.contains(e) ) Stats.guardedPrunedEdges++;
+            for( String e : guarded ) if( !plain.contains(e) ) Stats.guardedExtraEdges++;
+            out.add(dd);
         }
         out.sort(Comparator.comparingInt(d -> d.site._nid));
         return out;

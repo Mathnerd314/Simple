@@ -1219,15 +1219,18 @@ public final class CpaFreeInsert {
             if( allowed==null ) {
                 if( funOf(c)!=vfun ) continue;
             } else if( !allowed.contains(funOf(c)) ) continue;
-            boolean lastUse = true;
+            // Every may-false successor is a frontier edge (same
+            // completeness fix as CpaFree.decide(): the old form broke
+            // at the first live successor and dropped genuine edges
+            // that followed it in _succ order).
             for( CFGNode s : _succ.getOrDefault(c, List.of()) ) {
-                if( may.get(s) ) { lastUse = false; break; }
+                if( may.get(s) ) continue;
                 if( s instanceof ReturnNode ret && ret.in(2)!=null && flowsInto(v, ret.in(2)) ) continue;
                 if( allowed==null ) {
                     if( funOf(s)==vfun ) out.add(new Edge(c, s, c._nid+"->"+s._nid));
                 } else if( allowed.contains(funOf(s)) ) out.add(new Edge(c, s, c._nid+"->"+s._nid));
             }
-            if( lastUse && _succ.getOrDefault(c, List.of()).isEmpty() )
+            if( _succ.getOrDefault(c, List.of()).isEmpty() )
                 out.add(new Edge(c, null, c._nid+"->end"));
         }
         return out;
