@@ -135,6 +135,10 @@ public final class CpaFreeInsert {
          *  and which loop iteration produced this result (0 = baseline). */
         public List<Counterexample> counterexamples = List.of();
         public int cegarIteration;
+        /** Edge-CEGAR: the ambiguity enumeration for this run
+         *  (per-(site, frontier edge) classification; see
+         *  CpaEdgeAmbiguity). Null only if detection did not run. */
+        public CpaEdgeAmbiguity.AmbiguityReport ambiguity;
         /** The CodeGen this result was computed on (the transformed
          *  graph), so the driver can TypeCheck/Eval2 the refined graph. */
         public CodeGen code;
@@ -332,12 +336,17 @@ public final class CpaFreeInsert {
         if( CpaFree.Stats.on() )
             System.err.println("INSERT_STATS mode=" + mode + " ms analyze=" + tAnalyze
                 + " collect=" + tCollect + " insertAll=" + tInsert + " " + Stats.summary());
+        // Edge-CEGAR detection runs on the pre-checkpoint state:
+        // checkTotality() rebuilds _all/_cfg/_byNid, so the detector's
+        // node table and _succ/_pred views must be read before it.
+        CpaEdgeAmbiguity.AmbiguityReport ambiguity = e.detectAmbiguity();
         t0 = System.currentTimeMillis();
         TotalityResult t = e.checkTotality();
         long tCheck = System.currentTimeMillis()-t0;
         if( CpaFree.Stats.on() )
             System.err.println("INSERT_STATS mode=" + mode + " ms checkTotality=" + tCheck + " " + Stats.summary());
         RunResult r = new RunResult(mode, e._cpa.decisions(), e._sites, t);
+        r.ambiguity = ambiguity;
         r.freeCount = e.countFrees();
         for( SiteRecord s : e._sites ) {
             switch( s.status ) {
@@ -611,6 +620,13 @@ public final class CpaFreeInsert {
     // ("from->to", or "fallback@<block>" for the end-of-block fallback).
     private final Map<Node,Map<String,InsertedFree>> _sharedFrees = new IdentityHashMap<>();
 
+    // Statement-fallback gate tallies per site nid, recorded by
+    // insertAfterLastUse: {in-function use blocks, gate-blocked,
+    // null-ptr/mem}. The detector reads them for the LOOP_CARRIED
+    // cause (a use reachable after the last use statement, via a
+    // loop backedge, on every use block).
+    private final Map<Integer,int[]> _stmtGate = new HashMap<>();
+
     private void insertSharedOnEdge(SiteRecord rec, PointsTo.Site site, NewNode nnn,
                                     CpaFree.Decision d, Edge e, Node ptr) {
         insertSharedOnEdge(rec, site, nnn, d, e, ptr, ADV_BUDGET);
@@ -667,6 +683,204 @@ public final class CpaFreeInsert {
                     + " frontierEdges=" + d.frontier.size()
                     + " ms=" + (System.currentTimeMillis()-t0) + " " + Stats.summary());
         }
+    }
+
+    // ---- edge-CEGAR ambiguity detection ------------------------------
+    //
+    // Runs on a completed run (after insertAll, before checkTotality
+    // rebuilds the node table). For every (site, guarded-frontier
+    // edge) pair it records RESOLVED (an INSERTED free exists for
+    // that edge text, or the edge was refined-away by an applied
+    // refinement) or AMBIGUOUS with one cause from
+    // CpaEdgeAmbiguity.Cause -- see that class for the definition and
+    // the precedence order. Factory-returned sites are excluded: their
+    // frees are per call-result value, not per site frontier edge.
+    // The detector reads the pre-insertion _succ/_pred views and the
+    // _blockUse index; it never mutates the graph.
+
+    /** Was this site's statement fallback gate-blocked on at least
+     *  one use block -- i.e. a use of the site is reachable after
+     *  its last use statement, via a loop backedge (the LOOP_CARRIED
+     *  signal)? The gate is the statement fallback's
+     *  useReachableAfterStmt check; a site with any gate-blocked
+     *  block has loop-carried uses, so a block-end free would only
+     *  free the last instance. */
+    private boolean isLoopCarried(SiteRecord rec) {
+        int[] g = _stmtGate.get(((NewNode)rec.decision.site)._nid);
+        return g!=null && g[1]>0;
+    }
+
+    /** The join Phi for a not-placeable edge pointer: the value-Phi
+     *  the pointer feeds (a Phi/Parm input at a join Region), or --
+     *  when the pointer is defined by the join itself (e.g. the
+     *  allocation's Proj0 controlled by a loop-head Region) -- the
+     *  first value-Phi output of the pointer's def Region whose
+     *  points-to contains the site. Null when no such Phi exists.
+     *  Purity is PointsTo-exact: PURE only when the Phi's points-to
+     *  is exactly this site with no unknown. */
+    private CpaEdgeAmbiguity.PhiInfo joinPhiFor(Node ptr, PointsTo.Site site) {
+        Node phi = null;
+        CFGNode join = null;
+        if( ptr!=null ) {
+            for( Node o : new ArrayList<>(ptr._outputs) ) {
+                if( o instanceof PhiNode ph && !(ph instanceof MemPhiNode)
+                    && ph.in(0) instanceof RegionNode r ) { phi = ph; join = r; break; }
+            }
+        }
+        if( phi==null ) {
+            CFGNode defB = ptr==null ? null : defBlock(ptr);
+            if( defB instanceof RegionNode r ) {
+                for( Node o : new ArrayList<>(r._outputs) ) {
+                    if( o instanceof PhiNode ph && !(ph instanceof MemPhiNode) ) {
+                        PointsTo.Points p = _code._allocation._pointsTo.getPts(ph);
+                        if( p!=null && p._sites.contains(site) ) { phi = ph; join = r; break; }
+                    }
+                }
+                if( phi==null ) {
+                    for( Node o : new ArrayList<>(r._outputs) ) {
+                        if( o instanceof PhiNode ph && !(ph instanceof MemPhiNode) ) { phi = ph; join = r; break; }
+                    }
+                }
+            }
+        }
+        if( phi==null ) return null;
+        PointsTo.Points pp = _code._allocation._pointsTo.getPts(phi);
+        return new CpaEdgeAmbiguity.PhiInfo(phi, join,
+            CpaEdgeAmbiguity.purityOf(pp, site));
+    }
+
+    private CpaEdgeAmbiguity.AmbiguityReport detectAmbiguity() {
+        List<CpaEdgeAmbiguity.AmbiguousEdge> amb = new ArrayList<>();
+        Map<CpaEdgeAmbiguity.Cause,Integer> byCause = new EnumMap<>(CpaEdgeAmbiguity.Cause.class);
+        int resolved = 0, frontier = 0, guardAmb = 0, factoryEx = 0, entryArt = 0, outScope = 0;
+        int loopCarriedSites = 0;
+        CpaStmt st = _cpa.stmt();
+        for( SiteRecord rec : _sites ) {
+            if( rec.factoryReturned ) { factoryEx++; continue; }
+            PointsTo.Site site = rec.site;
+            if( site==null || !(rec.decision.site instanceof NewNode nnn) ) continue;
+            if( rec.status.equals("SKIPPED") && isLoopCarried(rec) ) loopCarriedSites++;
+            Map<String,Boolean> insertedByEdge = new HashMap<>();
+            Map<String,String> noteByEdge = new HashMap<>();
+            for( InsertedFree f : rec.frees ) {
+                if( f.status.equals("INSERTED") ) insertedByEdge.put(f.edge, true);
+                else if( f.status.equals("SKIPPED") && f.detail!=null
+                    && f.detail.startsWith("phiJoin-refined:") ) insertedByEdge.put(f.edge, true);
+                else if( f.status.equals("SKIPPED") && !noteByEdge.containsKey(f.edge) )
+                    noteByEdge.put(f.edge, f.detail);
+            }
+            boolean loopCarried = isLoopCarried(rec);
+            boolean anyInserted = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED"));
+            // In-scope edges for this site, mirroring insertForSite's
+            // split: the allocating function plus its transitive
+            // callers. Anything else is a callee edge (a use of a
+            // parameter in a callee, whose free belongs in the caller)
+            // or a function-entry artifact -- out of scope for the
+            // pass, counted separately, never LOOP_CARRIED.
+            CFGNode allocCfg = cfgOf(nnn);
+            FunNode siteFun = allocCfg==null ? null : funOf(allocCfg);
+            Set<FunNode> callerSet = null;
+            if( siteFun!=null ) {
+                callerSet = new HashSet<>(transitiveCallers(siteFun));
+                callerSet.add(siteFun);
+            }
+            for( String fe : rec.decision.guardedFrontier ) {
+                frontier++;
+                if( insertedByEdge.getOrDefault(fe, false) ) { resolved++; continue; }
+                int arrow = fe.indexOf("->");
+                int fromNid = Integer.parseInt(fe.substring(0, arrow));
+                String toS = fe.substring(arrow+2);
+                Node fromN = _byNid.get(fromNid);
+                CFGNode from = fromN instanceof CFGNode c ? c : null;
+                CFGNode to = null;
+                if( !toS.equals("end") ) {
+                    Node toN = _byNid.get(Integer.parseInt(toS));
+                    if( toN instanceof CFGNode c2 ) to = c2;
+                }
+                FunNode ff = from==null ? null : funOf(from);
+                FunNode tf = to==null ? ff : funOf(to);
+                boolean inScope = callerSet!=null && callerSet.contains(ff)
+                    && (to==null || callerSet.contains(tf));
+                String note = noteByEdge.get(fe);
+                CpaEdgeAmbiguity.GuardMeasurement gm = CpaEdgeAmbiguity.measureGuard(
+                    st, site, from, to,
+                    ifNid -> {
+                        Node n = _byNid.get(ifNid);
+                        return n instanceof CFGNode cg ? headOf(cg) : null;
+                    },
+                    this::dominates);
+                if( gm.ambiguous() ) guardAmb++;
+                CpaEdgeAmbiguity.Cause cause;
+                String datum;
+                boolean refinable = false;
+                if( note!=null && note.contains("needs field-load synthesis") ) {
+                    cause = CpaEdgeAmbiguity.Cause.FIELD_LOAD;
+                    datum = "cross-function Return edge; no field of the returned object holds this site";
+                } else if( note!=null && note.contains("no mem value found at edge") ) {
+                    if( to instanceof CProjNode p && p.in(0) instanceof IfNode iff ) {
+                        cause = CpaEdgeAmbiguity.Cause.NO_MEM_IF;
+                        datum = "If#" + iff._nid;
+                        refinable = true; // predecessor-walk mem (memAtEndOfBlock)
+                    } else {
+                        cause = CpaEdgeAmbiguity.Cause.OTHER;
+                        datum = "no mem at edge " + fe + " (successor is not an If arm)";
+                    }
+                } else if( note!=null && note.contains("not placeable here") ) {
+                    Node ptr = ptrForEdge(site, nnn, from, to);
+                    CFGNode defB = ptr==null ? null : defBlock(ptr);
+                    // A FunNode IS a RegionNode (function entry), but a
+                    // value defined there is not a join-Phi disagreement
+                    // -- it is a cross-function scope failure, so it
+                    // stays OTHER. Only a genuine join / loop-head
+                    // Region is PHI_DISAGREE.
+                    if( defB instanceof RegionNode && !(defB instanceof FunNode) ) {
+                        CpaEdgeAmbiguity.PhiInfo pi = joinPhiFor(ptr, site);
+                        String phiDatum = pi==null ? "no value-Phi at join"
+                            : "phi#" + pi.phi()._nid + " " + pi.purity();
+                        datum = "ptr#" + (ptr==null ? -1 : ptr._nid)
+                            + " defBlock Region#" + defB._nid + " " + phiDatum;
+                        cause = CpaEdgeAmbiguity.Cause.PHI_DISAGREE;
+                        refinable = pi!=null && pi.purity()==CpaEdgeAmbiguity.PhiPurity.PURE;
+                    } else {
+                        cause = CpaEdgeAmbiguity.Cause.OTHER;
+                        datum = "ptr#" + (ptr==null ? -1 : ptr._nid)
+                            + " defBlock#" + (defB==null ? -1 : defB._nid)
+                            + (defB instanceof FunNode ? " (function-entry Region, not a join)" : " (not a Region)");
+                    }
+                } else if( note!=null && note.contains("successor ctrl input is not the edge source") ) {
+                    cause = CpaEdgeAmbiguity.Cause.CTRL_SHAPE;
+                    datum = note;
+                } else if( gm.ambiguous() ) {
+                    cause = CpaEdgeAmbiguity.Cause.GUARD;
+                    datum = "If#" + gm.ifNid() + " arm " + gm.arm()
+                        + (gm.ifDominatesEdge() ? " dominates edge" : " does NOT dominate edge");
+                    refinable = gm.ifDominatesEdge();
+                } else if( fromNid==2 ) {
+                    cause = CpaEdgeAmbiguity.Cause.OTHER;
+                    datum = "entry edge (flat-CFG artifact: no pointer in scope at program entry)";
+                    entryArt++;
+                } else if( !inScope ) {
+                    cause = CpaEdgeAmbiguity.Cause.OTHER;
+                    datum = "callee / out-of-scope edge (free belongs in the caller, not here)";
+                    outScope++;
+                } else if( loopCarried ) {
+                    cause = CpaEdgeAmbiguity.Cause.LOOP_CARRIED;
+                    datum = "statement fallback gate-blocked on all " + _stmtGate.get(nnn._nid)[0] + " use block(s)";
+                } else if( note==null ) {
+                    cause = CpaEdgeAmbiguity.Cause.OTHER;
+                    datum = anyInserted
+                        ? "caller edge not tried (an in-function free already exists)"
+                        : "edge never attempted (in-scope)";
+                } else {
+                    cause = CpaEdgeAmbiguity.Cause.OTHER;
+                    datum = note;
+                }
+                amb.add(new CpaEdgeAmbiguity.AmbiguousEdge(nnn._nid, fe, cause, datum, refinable));
+                byCause.merge(cause, 1, Integer::sum);
+            }
+        }
+        return new CpaEdgeAmbiguity.AmbiguityReport(amb, byCause, resolved, frontier,
+            guardAmb, factoryEx, entryArt, outScope, loopCarriedSites);
     }
 
     private void insertForSite(SiteRecord rec, PointsTo.Site site, NewNode nnn, CpaFree.Decision d) {
@@ -1623,6 +1837,28 @@ public final class CpaFreeInsert {
         return _valueMayCache.computeIfAbsent(v, this::mayUseForValue);
     }
 
+    /** tryAdvance, plus an alias entry for the ORIGINAL edge when the
+     *  advance succeeds: the free sits at the advanced edge, but the
+     *  original edge's ambiguity is resolved by it, so the detector
+     *  must see an INSERTED entry under the original edge text. The
+     *  alias shares the free (same node, same afterBlock); the
+     *  totality checker treats it as the same covering event. */
+    private boolean tryAdvanceAliased(SiteRecord rec, PointsTo.Site site, NewNode nnn,
+                                      CpaFree.Decision d, CFGNode c, CFGNode s, Node ptr,
+                                      int budget, String origEdge) {
+        int before = rec.frees.size();
+        if( !tryAdvance(rec, site, nnn, d, c, s, ptr, budget) ) return false;
+        for( int i=before; i<rec.frees.size(); i++ ) {
+            InsertedFree f = rec.frees.get(i);
+            if( f.status.equals("INSERTED") ) {
+                rec.frees.add(new InsertedFree(d, f.free, f.ptr, origEdge, "INSERTED",
+                    "advanced to " + f.edge, f.afterBlock));
+                break;
+            }
+        }
+        return true;
+    }
+
     private boolean tryAdvance(SiteRecord rec, PointsTo.Site site, NewNode nnn,
                                CpaFree.Decision d, CFGNode c, CFGNode s, Node ptr, int budget) {
         if( budget<=0 || s==null || ptr==null ) return false;
@@ -1787,7 +2023,7 @@ public final class CpaFreeInsert {
             // already the old free's memOut).
             if( chain!=null ) M = chain.in(1);
             if( !placeableCheck(ptr, M, freeCtrl) ) {
-                if( tryAdvance(rec, site, nnn, d, c, s, ptr, advBudget) ) return;
+                if( tryAdvanceAliased(rec, site, nnn, d, c, s, ptr, advBudget, edgeText) ) return;
                 placeable(rec, d, edgeText, ptr, M, freeCtrl);
                 return;
             }
@@ -1815,7 +2051,7 @@ public final class CpaFreeInsert {
             FreeNode chain = chainHead(s.in(0), ctrlFor(c));
             if( chain!=null ) M = chain.in(1);
             if( !placeableCheck(ptr, M, ctrlFor(c)) ) {
-                if( tryAdvance(rec, site, nnn, d, c, s, ptr, advBudget) ) return;
+                if( tryAdvanceAliased(rec, site, nnn, d, c, s, ptr, advBudget, edgeText) ) return;
                 placeable(rec, d, edgeText, ptr, M, ctrlFor(c));
                 return;
             }
@@ -1852,7 +2088,7 @@ public final class CpaFreeInsert {
             }
             if( chain!=null ) M = chain.in(1);
             if( !placeableCheck(ptr, M, fc) ) {
-                if( tryAdvance(rec, site, nnn, d, c, s, ptr, advBudget) ) return;
+                if( tryAdvanceAliased(rec, site, nnn, d, c, s, ptr, advBudget, edgeText) ) return;
                 placeable(rec, d, edgeText, ptr, M, fc);
                 return;
             }
@@ -2086,6 +2322,7 @@ public final class CpaFreeInsert {
         if( System.getenv("CPA_DEBUG")!=null )
             System.err.println("CPA_DEBUG stmt-fallback site#"+nnn._nid+" useBlocksInFun="+dbgBlocks
                 +" gateBlocked="+dbgGate+" nullPtrMem="+dbgPtrMem+" tried="+dbgTried);
+        _stmtGate.put(nnn._nid, new int[]{dbgBlocks, dbgGate, dbgPtrMem});
     }
 
     /** Shared-free dedup for statement frees, mirroring
@@ -2635,6 +2872,7 @@ public final class CpaFreeInsert {
             boolean added = acc.addAll(fresh);
             System.out.println("CEGAR mode " + mode + " iteration " + (iter+1) + ": totality false, "
                 + cexs.size() + " counterexample(s), fresh refinements: " + added + " " + fresh);
+            if( r.ambiguity!=null ) System.out.println("  " + r.ambiguity.summary());
             if( !added ) {
                 System.out.println("CEGAR mode " + mode + ": no refinement applies to the remaining "
                     + cexs.size() + " failure(s); stopping.");
@@ -2734,6 +2972,26 @@ public final class CpaFreeInsert {
             + " | heap+free sites: " + r.heapSites + " | refined: " + r.refinedSites
             + " | unsupported: " + r.unsupportedSites + " | skipped: " + r.skippedSites
             + " | transferred: " + r.transferredSites);
+        if( r.ambiguity!=null ) {
+            System.out.println(r.ambiguity.summary());
+            int shown = 0;
+            for( CpaEdgeAmbiguity.AmbiguousEdge e : r.ambiguity.edges() ) {
+                if( shown>=60 ) break;
+                System.out.println("  AMBIG " + e);
+                shown++;
+            }
+            if( r.ambiguity.edges().size()>shown )
+                System.out.println("  ... and " + (r.ambiguity.edges().size()-shown) + " more ambiguous edges");
+            Map<String,Integer> hist = new TreeMap<>();
+            for( CpaEdgeAmbiguity.AmbiguousEdge e : r.ambiguity.edges() )
+                hist.merge(e.cause() + " :: " + e.datum(), 1, Integer::sum);
+            List<Map.Entry<String,Integer>> top = new ArrayList<>(hist.entrySet());
+            top.sort((a, b) -> b.getValue() - a.getValue());
+            System.out.println("  ambiguous-edge histogram (cause :: datum):");
+            for( int i=0; i<Math.min(100, top.size()); i++ )
+                System.out.println("    " + top.get(i).getValue() + "x " + top.get(i).getKey());
+            if( top.size()>100 ) System.out.println("    ... and " + (top.size()-100) + " more datum classes");
+        }
         if( cegar ) System.out.println("CEGAR iterations used: " + (r.cegarIteration+1));
         System.out.println("totality ok: " + r.totality.ok);
         for( String f : r.totality.failures ) System.out.println("  FAIL " + f);
