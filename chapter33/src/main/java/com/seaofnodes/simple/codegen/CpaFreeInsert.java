@@ -1979,7 +1979,21 @@ public final class CpaFreeInsert {
                 }
             } else {
                 CFGNode ub = u instanceof CFGNode c ? headOf(c) : cfgOf(u);
-                if( dominates(S, ub) ) {
+                // The free's memOut is only defined on paths through
+                // the free's own block. Dominated-by-S alone is not
+                // enough: S can be a join Region whose other
+                // predecessors never execute the free -- the Phi case,
+                // where a Store in the join block consumes the mem on
+                // both arms. Rewiring it to memOut makes GCM schedule
+                // the free's mem value on a path where it was never
+                // produced: _doSchedLate walks an idom chain past the
+                // def block to null (NPE in better()). Require the use
+                // to be dominated by the free's block as well; a use
+                // only reachable via the free's edge satisfies both.
+                // (Phi-CEGAR, commit 2: phiuse.smp / phiuse-oneif.smp
+                // crashed Eval2 exactly this way before this fix.)
+                CFGNode fb = free!=null && free.in(0) instanceof CFGNode fc ? headOf(fc) : null;
+                if( fb!=null && dominates(S, ub) && dominates(fb, ub) ) {
                     for( int i=0; i<u.nIns(); i++ )
                         if( u.in(i)==M ) { u.setDef(i, memOut); n++; }
                 }
