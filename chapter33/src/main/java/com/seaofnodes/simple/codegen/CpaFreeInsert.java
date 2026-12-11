@@ -608,6 +608,11 @@ public final class CpaFreeInsert {
 
     private void insertSharedOnEdge(SiteRecord rec, PointsTo.Site site, NewNode nnn,
                                     CpaFree.Decision d, Edge e, Node ptr) {
+        insertSharedOnEdge(rec, site, nnn, d, e, ptr, ADV_BUDGET);
+    }
+
+    private void insertSharedOnEdge(SiteRecord rec, PointsTo.Site site, NewNode nnn,
+                                    CpaFree.Decision d, Edge e, Node ptr, int advBudget) {
         Map<String,InsertedFree> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
         InsertedFree shared = byEdge.get(e.text());
         if( shared!=null ) {
@@ -616,7 +621,7 @@ public final class CpaFreeInsert {
             return;
         }
         int before = rec.frees.size();
-        insertOnEdge(rec, site, nnn, d, e.from(), e.to(), e.text(), ptr);
+        insertOnEdge(rec, site, nnn, d, e.from(), e.to(), e.text(), ptr, advBudget);
         if( rec.frees.size()>before ) {
             InsertedFree added = rec.frees.get(rec.frees.size()-1);
             if( added.status.equals("INSERTED") ) byEdge.put(e.text(), added);
@@ -1561,18 +1566,88 @@ public final class CpaFreeInsert {
      *  _doSchedLate walks the idom chain past the def block to null
      *  (NPE in better()). Such an edge is unplaceable, not merely
      *  unproven: record it SKIPPED and return false. */
-    private boolean placeable(SiteRecord rec, CpaFree.Decision d, String edgeText,
-                              Node ptr, Node mem, Node ctrlNode) {
+    private boolean placeableCheck(Node ptr, Node mem, Node ctrlNode) {
         CFGNode fb = ctrlNode instanceof CFGNode c ? headOf(c) : null;
         CFGNode defP = ptr==null ? null : defBlock(ptr);
         CFGNode defM = mem==null ? null : defBlock(mem);
-        if( fb!=null && defP!=null && dominatesOrEntry(defP, fb)
-            && (defM==null || dominatesOrEntry(defM, fb)) ) return true;
+        return fb!=null && defP!=null && dominatesOrEntry(defP, fb)
+            && (defM==null || dominatesOrEntry(defM, fb));
+    }
+
+    private boolean placeable(SiteRecord rec, CpaFree.Decision d, String edgeText,
+                              Node ptr, Node mem, Node ctrlNode) {
+        if( placeableCheck(ptr, mem, ctrlNode) ) return true;
+        CFGNode fb = ctrlNode instanceof CFGNode c ? headOf(c) : null;
+        CFGNode defP = ptr==null ? null : defBlock(ptr);
+        CFGNode defM = mem==null ? null : defBlock(mem);
         rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
             "free not placeable here: pointer/mem def does not dominate free block"
             + " (free#" + (fb==null ? -1 : fb._nid)
             + " ptrDef#" + (defP==null ? -1 : defP._nid)
             + " memDef#" + (defM==null ? -1 : defM._nid) + ")", null));
+        return false;
+    }
+
+    /** Advance-to-dominated-join: the frontier edge (c,s) is not
+     *  placeable (the pointer/mem defs do not dominate it), but a free
+     *  can still go downstream, at the first edge past s where the
+     *  defs DO dominate and no use of the value remains reachable.
+     *  Walk forward along single-successor chains (same function, no
+     *  use reachable at any step, never out of a loop the edge started
+     *  in), and insert at the first placeable edge found. The walk is
+     *  bounded by `budget` (total advance steps for this attempt,
+     *  shared with recursive attempts). Returns true if a free was
+     *  inserted at an advanced edge (the caller then records nothing
+     *  for the original edge); false if no advance was possible.
+     *  The no-use condition is the conjunction of site may-use (what
+     *  the totality checker tests) and value may-use (what the runtime
+     *  needs: a use of this pointer after the free is a real
+     *  use-after-free even when the checker would pass). */
+    private static final int ADV_BUDGET = 32;
+    private final Map<Node,Map<CFGNode,Boolean>> _valueMayCache = new IdentityHashMap<>();
+
+    private Map<CFGNode,Boolean> mayUseForValueCached(Node v) {
+        return _valueMayCache.computeIfAbsent(v, this::mayUseForValue);
+    }
+
+    private boolean tryAdvance(SiteRecord rec, PointsTo.Site site, NewNode nnn,
+                               CpaFree.Decision d, CFGNode c, CFGNode s, Node ptr, int budget) {
+        if( budget<=0 || s==null || ptr==null ) return false;
+        Map<CFGNode,Boolean> valMay = mayUseForValueCached(ptr);
+        Map<CFGNode,Set<PointsTo.Site>> siteMay = _cpa.mayUse();
+        Set<CFGNode> seen = new HashSet<>();
+        CFGNode cur = s;
+        int steps = 0;
+        while( steps < budget ) {
+            if( cur==null || !seen.add(cur) ) return false;
+            List<CFGNode> succs = _succ.getOrDefault(cur, List.of());
+            if( succs.size()!=1 ) return false;   // branching: no unique advance
+            CFGNode nxt = succs.get(0);
+            if( nxt==null || funOf(nxt)!=funOf(s) ) return false;
+            if( inLoop(cur) && !inLoop(nxt) ) return false; // never out of the loop
+            if( siteMay.getOrDefault(nxt, Set.of()).contains(site) ) return false;
+            if( Boolean.TRUE.equals(valMay.get(nxt)) ) return false;
+            Node m2 = memAtEdge(cur, nxt, nnn._nid + ":" + cur._nid + "->" + nxt._nid);
+            if( m2!=null ) {
+                // Free block for edge cur->nxt, by branch shape (same
+                // rule insertOnEdge's placeable() uses there): Region
+                // or block-head successor takes the free at the end of
+                // cur's block; otherwise at the start of nxt's.
+                CFGNode fb;
+                if( nxt instanceof RegionNode ) fb = headOf(cur);
+                else if( nxt.nIns()>0 && nxt.in(0)==cur && cur.blockHead()
+                         && !(cur instanceof CallEndNode) ) fb = headOf(cur);
+                else fb = headOf(nxt);
+                CFGNode defP = defBlock(ptr), defM = defBlock(m2);
+                if( defP!=null && dominatesOrEntry(defP, fb)
+                    && (defM==null || dominatesOrEntry(defM, fb)) ) {
+                    insertSharedOnEdge(rec, site, nnn, d, new Edge(cur, nxt, cur._nid + "->" + nxt._nid),
+                                       ptr, budget - steps - 1);
+                    return true;
+                }
+            }
+            cur = nxt; steps++;
+        }
         return false;
     }
 
@@ -1638,7 +1713,8 @@ public final class CpaFreeInsert {
     }
 
     private void insertOnEdge(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                              CpaFree.Decision d, CFGNode c, CFGNode s, String edgeText, Node ptr) {
+                              CpaFree.Decision d, CFGNode c, CFGNode s, String edgeText, Node ptr,
+                              int advBudget) {
         Stats.insertOnEdgeCalls++;
         Node M = s==null ? null : memAtEdge(c, s, rec.decision.site._nid + ":" + edgeText);
         if( s!=null && M==null ) {
@@ -1697,7 +1773,11 @@ public final class CpaFreeInsert {
             // consumed at this edge (the Region's MemPhi input is
             // already the old free's memOut).
             if( chain!=null ) M = chain.in(1);
-            if( !placeable(rec, d, edgeText, ptr, M, freeCtrl) ) return;
+            if( !placeableCheck(ptr, M, freeCtrl) ) {
+                if( tryAdvance(rec, site, nnn, d, c, s, ptr, advBudget) ) return;
+                placeable(rec, d, edgeText, ptr, M, freeCtrl);
+                return;
+            }
             free = new FreeNode(nnn, freeCtrl, M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
@@ -1721,7 +1801,11 @@ public final class CpaFreeInsert {
             // ctrl was ctrlFor(c)): chain before it.
             FreeNode chain = chainHead(s.in(0), ctrlFor(c));
             if( chain!=null ) M = chain.in(1);
-            if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(c)) ) return;
+            if( !placeableCheck(ptr, M, ctrlFor(c)) ) {
+                if( tryAdvance(rec, site, nnn, d, c, s, ptr, advBudget) ) return;
+                placeable(rec, d, edgeText, ptr, M, ctrlFor(c));
+                return;
+            }
             free = new FreeNode(nnn, ctrlFor(c), M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
@@ -1754,7 +1838,11 @@ public final class CpaFreeInsert {
                 return;
             }
             if( chain!=null ) M = chain.in(1);
-            if( !placeable(rec, d, edgeText, ptr, M, fc) ) return;
+            if( !placeableCheck(ptr, M, fc) ) {
+                if( tryAdvance(rec, site, nnn, d, c, s, ptr, advBudget) ) return;
+                placeable(rec, d, edgeText, ptr, M, fc);
+                return;
+            }
             free = new FreeNode(nnn, fc, M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
