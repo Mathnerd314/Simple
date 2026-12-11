@@ -166,6 +166,11 @@ public final class CpaFreeInsert {
         /** The CodeGen this result was computed on (the transformed
          *  graph), so the driver can TypeCheck/Eval2 the refined graph. */
         public CodeGen code;
+        /** Graph output (driver `graph` flag only; null otherwise):
+         *  detached Sea-of-Nodes snapshots from before analysis/
+         *  insertion and after insertAll, for DOT rendering. On a
+         *  CEGAR run these are the FINAL iteration's captures. */
+        public CpaGraphDot.Capture graphBefore, graphAfter;
         RunResult(int mode, List<CpaFree.Decision> ds, List<SiteRecord> ss, TotalityResult t) {
             this.mode=mode; decisions=ds; sites=ss; totality=t;
         }
@@ -374,6 +379,15 @@ public final class CpaFreeInsert {
 
     /** Same, with CEGAR refinements active. */
     public static RunResult run(CodeGen code, int mode, Refinements refs) {
+        return run(code, mode, refs, false);
+    }
+
+    /** Same, optionally capturing before/after graph snapshots for
+     *  DOT output (driver `graph` flag). Capture is read-only and
+     *  must not change any decision or count. */
+    public static RunResult run(CodeGen code, int mode, Refinements refs, boolean graph) {
+        CpaGraphDot.Capture graphBefore = graph
+            ? CpaGraphDot.capture(code, "before free insertion (mode " + mode + ")") : null;
         long t0 = System.currentTimeMillis();
         CpaFreeInsert e = new CpaFreeInsert(code, mode, refs);
         long tAnalyze = System.currentTimeMillis()-t0;
@@ -386,6 +400,8 @@ public final class CpaFreeInsert {
         long tCollect = System.currentTimeMillis()-t0;
         t0 = System.currentTimeMillis();
         e.insertAll();
+        CpaGraphDot.Capture graphAfter = graph
+            ? CpaGraphDot.capture(code, "after free insertion (mode " + mode + ")") : null;
         long tInsert = System.currentTimeMillis()-t0;
         if( CpaFree.Stats.on() )
             System.err.println("INSERT_STATS mode=" + mode + " ms analyze=" + tAnalyze
@@ -403,6 +419,8 @@ public final class CpaFreeInsert {
         if( CpaFree.Stats.on() )
             System.err.println("INSERT_STATS mode=" + mode + " ms checkTotality=" + tCheck + " " + Stats.summary());
         RunResult r = new RunResult(mode, e._cpa.decisions(), e._sites, t);
+        r.graphBefore = graphBefore;
+        r.graphAfter = graphAfter;
         r.ambiguity = ambiguity;
         r.memWalkUnblocked = e._memWalkUnblocked;
         r.phiJoinSummary = e.phiJoinSummary();
@@ -3392,11 +3410,11 @@ public final class CpaFreeInsert {
      *  PHI_DISAGREE edges become phiJoin keys via
      *  selectEdgeRefinements). Returns the LAST iteration's result
      *  (with its iteration index and counterexample list attached). */
-    private static RunResult runCegar(String src, long arg, String sysdir, int mode) throws Exception {
+    private static RunResult runCegar(String src, long arg, String sysdir, int mode, boolean graph) throws Exception {
         Refinements acc = new Refinements();
         RunResult last = null;
         for( int iter=0; iter<MAX_CEGAR_ITERS; iter++ ) {
-            RunResult r = runOnePass(src, arg, sysdir, mode, acc, iter);
+            RunResult r = runOnePass(src, arg, sysdir, mode, acc, iter, graph);
             last = r;
             if( r.totality.ok ) {
                 System.out.println("CEGAR mode " + mode + ": totality ok after " + (iter+1)
@@ -3430,7 +3448,7 @@ public final class CpaFreeInsert {
      *  Like runOne but without the TypeCheck/Eval2 tail (that runs
      *  once, on the final iteration's graph, in runOne). */
     private static RunResult runOnePass(String src, long arg, String sysdir, int mode,
-                                        Refinements refs, int iteration) throws Exception {
+                                        Refinements refs, int iteration, boolean graph) throws Exception {
         CodeGen code;
         if( sysdir!=null ) {
             code = new CodeGen(sysdir, "/tmp/cpa-out", null, "Main", src, 123, true, TypeInteger.BOT);
@@ -3439,7 +3457,7 @@ public final class CpaFreeInsert {
         }
         code.driver(CodeGen.Phase.Allocation);
         if( !code._allocation._pointsTo.verify() ) System.err.println("WARNING: PointsTo did not verify");
-        RunResult r = run(code, mode, refs);
+        RunResult r = run(code, mode, refs, graph);
         r.cegarIteration = iteration;
         r.code = code;
         return r;
@@ -3449,19 +3467,37 @@ public final class CpaFreeInsert {
 
     public static void main(String[] args) throws Exception {
         if( args.length < 1 ) {
-            System.err.println("usage: CpaFreeInsert <program.smp> [arg] [sysdir] [mode: 1|2|both] [nocegar]");
+            System.err.println("usage: CpaFreeInsert <program.smp> [arg] [sysdir] [mode: 1|2|both] [nocegar] [graph]");
             System.exit(2);
         }
+        // Flags `graph` and `nocegar` may appear anywhere after the
+        // program name (so `box.smp graph` and `box.smp 42 graph`
+        // both work); the remaining arguments keep their old
+        // positional meaning, so existing invocations are unchanged.
+        List<String> pos = new ArrayList<>();
+        boolean graph = false, cegar = true;
+        for( int i=1; i<args.length; i++ ) {
+            if( args[i].equals("graph") ) graph = true;
+            else if( args[i].equals("nocegar") ) cegar = false;
+            else pos.add(args[i]);
+        }
         String src = Files.readString(Path.of(args[0]));
-        long arg = args.length > 1 ? Long.parseLong(args[1]) : 42;
-        String sysdir = args.length > 2 ? args[2] : null;
+        long arg = pos.size() > 0 ? Long.parseLong(pos.get(0)) : 42;
+        String sysdir = pos.size() > 1 ? pos.get(1) : null;
         int mode = 0; // both
-        if( args.length > 3 ) mode = args[3].equals("both") ? 0 : Integer.parseInt(args[3]);
-        boolean cegar = args.length <= 4 || !args[4].equals("nocegar");
+        if( pos.size() > 2 ) mode = pos.get(2).equals("both") ? 0 : Integer.parseInt(pos.get(2));
 
         RunResult r1 = null, r2 = null;
-        if( mode==0 || mode==MODE_HEAP_FREE ) r1 = runOne(src, arg, sysdir, MODE_HEAP_FREE, cegar);
-        if( mode==0 || mode==MODE_STACK_REGION ) r2 = runOne(src, arg, sysdir, MODE_STACK_REGION, cegar);
+        if( mode==0 || mode==MODE_HEAP_FREE ) r1 = runOne(src, arg, sysdir, MODE_HEAP_FREE, cegar, graph);
+        if( mode==0 || mode==MODE_STACK_REGION ) r2 = runOne(src, arg, sysdir, MODE_STACK_REGION, cegar, graph);
+        if( graph ) {
+            // Single mode: <program>-before.dot / -after.dot next to
+            // the program file. Both modes: -mode1- / -mode2- infix
+            // so the second run does not overwrite the first.
+            boolean both = r1!=null && r2!=null;
+            if( r1!=null ) writeGraphFiles(args[0], r1, both);
+            if( r2!=null ) writeGraphFiles(args[0], r2, both);
+        }
 
         if( r1!=null && r2!=null ) {
             System.out.println("\n== mode comparison ==");
@@ -3477,11 +3513,50 @@ public final class CpaFreeInsert {
         return r.evalError!=null ? "ERR:"+r.evalError : String.valueOf(r.evalResult);
     }
 
-    private static RunResult runOne(String src, long arg, String sysdir, int mode) throws Exception {
-        return runOne(src, arg, sysdir, mode, true);
+    /** Driver `graph` flag: write before/after DOT next to the
+     *  program file, print counts and the render commands, and
+     *  render SVGs too if `dot` is on PATH (never fail the run
+     *  if it is not, or if rendering times out). */
+    private static void writeGraphFiles(String prog, RunResult r, boolean bothModes) throws Exception {
+        if( r.graphBefore==null || r.graphAfter==null ) return;
+        Path p = Path.of(prog);
+        String name = p.getFileName().toString();
+        if( name.endsWith(".smp") ) name = name.substring(0, name.length()-4);
+        String infix = bothModes ? "-mode" + r.mode : "";
+        Path dir = p.getParent()!=null ? p.getParent() : Path.of(".");
+        for( String when : new String[]{"before", "after"} ) {
+            CpaGraphDot.Capture c = when.equals("before") ? r.graphBefore : r.graphAfter;
+            Path dot = dir.resolve(name + infix + "-" + when + ".dot");
+            Path svg = dir.resolve(name + infix + "-" + when + ".svg");
+            Files.writeString(dot, c.toDot());
+            System.out.println("graph mode " + r.mode + " " + when + ": " + dot
+                + " (" + c.shownNodes() + " nodes shown of " + c.totalNodes() + " total, "
+                + c.shownEdges() + " edges, " + c.newCount() + " NewNode site(s), "
+                + c.freeCount() + " FreeNode(s)"
+                + (c.focused() ? ", FOCUSED subgraph -- full graph too large to demo" : "") + ")");
+            System.out.println("  render: dot -Tsvg -o " + svg + " " + dot);
+            try {
+                Process proc = new ProcessBuilder("dot", "-Tsvg", "-o",
+                    svg.toString(), dot.toString()).redirectErrorStream(true).start();
+                if( proc.waitFor(60, java.util.concurrent.TimeUnit.SECONDS) ) {
+                    if( proc.exitValue()==0 ) System.out.println("  rendered: " + svg);
+                    else System.out.println("  dot failed (exit " + proc.exitValue()
+                        + "); DOT file is still written");
+                } else {
+                    proc.destroyForcibly();
+                    System.out.println("  dot timed out after 60s; DOT file is still written");
+                }
+            } catch( java.io.IOException e ) {
+                System.out.println("  dot not on PATH; render with the command above");
+            }
+        }
     }
 
-    private static RunResult runOne(String src, long arg, String sysdir, int mode, boolean cegar) throws Exception {
+    private static RunResult runOne(String src, long arg, String sysdir, int mode) throws Exception {
+        return runOne(src, arg, sysdir, mode, true, false);
+    }
+
+    private static RunResult runOne(String src, long arg, String sysdir, int mode, boolean cegar, boolean graph) throws Exception {
         // CEGAR loop (default): iterate analysis+insertion+totality on
         // fresh graphs, refining on the failures. The final iteration's
         // graph (kept in r.code) is the one driven to TypeCheck/Eval2
@@ -3490,7 +3565,7 @@ public final class CpaFreeInsert {
         CodeGen code;
         RunResult r;
         if( cegar ) {
-            r = runCegar(src, arg, sysdir, mode);
+            r = runCegar(src, arg, sysdir, mode, graph);
             code = r.code;
         } else {
             if( sysdir!=null ) {
@@ -3500,7 +3575,7 @@ public final class CpaFreeInsert {
             }
             code.driver(CodeGen.Phase.Allocation);
             if( !code._allocation._pointsTo.verify() ) System.err.println("WARNING: PointsTo did not verify");
-            r = run(code, mode);
+            r = run(code, mode, new Refinements(), graph);
             r.code = code;
         }
         System.out.println("\n== mode " + mode + (mode==MODE_HEAP_FREE ? " (heap + free)" : " (stack/region refinement)") + " ==");
