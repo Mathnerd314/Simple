@@ -3105,11 +3105,33 @@ public final class CpaFreeInsert {
         return refs;
     }
 
+    /** Edge-targeted refinements for a run's ambiguity enumeration:
+     *  a refinable PHI_DISAGREE edge (pure join Phi, per the
+     *  detector) becomes a phiJoin key for the next iteration. Other
+     *  causes need no knob: NO_MEM_IF is always-on (the
+     *  predecessor-walk mem, not a refinement); GUARD measured zero
+     *  on every program tried, so no literal-split code exists (if it
+     *  ever measures non-zero, the split applies only when the
+     *  distinguishing If dominates the edge, else UNREFINABLE);
+     *  LOOP_CARRIED / FIELD_LOAD / CTRL_SHAPE are unrefinable by
+     *  edge splitting and counted only -- LOOP_CARRIED keeps the
+     *  existing OLD-instance path via selectRefinements. */
+    private static Refinements selectEdgeRefinements(RunResult r) {
+        Refinements refs = new Refinements();
+        if( r.ambiguity!=null )
+            for( CpaEdgeAmbiguity.AmbiguousEdge e : r.ambiguity.edges() )
+                if( e.cause()==CpaEdgeAmbiguity.Cause.PHI_DISAGREE && e.refinable() )
+                    refs.phiJoin.add(e.siteNid() + ":" + e.edge());
+        return refs;
+    }
+
     /** One CEGAR run: a fresh CodeGen per iteration (so node ids are
      *  stable and refinements keyed by nid stay valid), analysis +
-     *  insertion + totality each time, refining on the failures.
-     *  Returns the LAST iteration's result (with its iteration index
-     *  and counterexample list attached). */
+     *  insertion + totality each time, refining on the failures (and,
+     *  since edge-CEGAR, on the ambiguity enumeration: refinable
+     *  PHI_DISAGREE edges become phiJoin keys via
+     *  selectEdgeRefinements). Returns the LAST iteration's result
+     *  (with its iteration index and counterexample list attached). */
     private static RunResult runCegar(String src, long arg, String sysdir, int mode) throws Exception {
         Refinements acc = new Refinements();
         RunResult last = null;
@@ -3124,9 +3146,12 @@ public final class CpaFreeInsert {
             List<Counterexample> cexs = extractCounterexamples(r);
             r.counterexamples = cexs;
             Refinements fresh = selectRefinements(cexs);
+            Refinements edgeFresh = selectEdgeRefinements(r);
             boolean added = acc.addAll(fresh);
+            added |= acc.addAll(edgeFresh);
             System.out.println("CEGAR mode " + mode + " iteration " + (iter+1) + ": totality false, "
-                + cexs.size() + " counterexample(s), fresh refinements: " + added + " " + fresh);
+                + cexs.size() + " counterexample(s), fresh refinements: " + added + " " + fresh
+                + " edge: " + edgeFresh);
             if( r.ambiguity!=null ) System.out.println("  " + r.ambiguity.summary());
             if( r.phiJoinSummary!=null ) System.out.println("  " + r.phiJoinSummary);
             if( !added ) {
