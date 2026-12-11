@@ -1,0 +1,11 @@
+// Verbatim from Chapter33Test.java, testAllocation2PointerArrays.
+struct Thing {
+    i64 x;
+    new Thing = { i64 x -> self.x=x; };
+};
+val read_noInline = { Thing t -> t.x; };
+val readArray_noInline={Thing?[] xs,u32 i -> xs[i] ? read_noInline(xs[i]) : 0;};
+val xs=new Thing?[2];
+xs[0]=new Thing(arg);
+xs[1]=new Thing(arg+1);
+return readArray_noInline(xs,0)+readArray_noInline(xs,1);

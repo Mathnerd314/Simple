@@ -1,0 +1,4 @@
+// Verbatim from SeaOfNodes/Simple, chapter33/src/test/java/com/seaofnodes/simple/Chapter33Test.java
+// testPrivateMemoryDefaultDoesNotEscape. Eval2(arg=42) == "42".
+struct Box { int n; new Box = { int x -> n=x; }; };
+return new Box(((arg<<32)>>32)).n;

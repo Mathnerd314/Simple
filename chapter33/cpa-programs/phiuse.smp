@@ -1,0 +1,27 @@
+// Phi-CEGAR test (Allan's example, Dec 10, 2026): one Box, used only
+// under two separate guards, with the pointer itself flowing through
+// a Phi at a join.
+//
+//   Box? !b = new Box(7);      // b is mutable, so the nulling below
+//   if (arg==0) b = null;       // makes b a Phi(new, null) at the join
+//   if (arg==1) r = b.n;        // use under guard X: arg==1
+//   if (arg==2) r = r + b.n;    // use under guard Y: arg==2
+//
+// The site's use predicate is (arg==1 AND b non-null) OR (arg==2 AND
+// b non-null): at the join after the two ifs the plain may-use says
+// "maybe used", but the predicate says the last use is past exactly
+// when X or Y held. The free belongs at the first point where the
+// predicate says no further use is possible -- after the second if's
+// join -- freeing the join Phi itself (free(null) is a no-op on the
+// arg==0 path). The baseline pass SKIPs this site (PHI_DISAGREE: the
+// edge pointer is the Phi input whose def block is the join Region
+// and does not dominate the free block), totality LEAK.
+//
+// Eval2: arg=0 -> 0, arg=1 -> 7, arg=2 -> 7, arg=42 -> 0.
+struct Box { int n; new Box = { int x -> n=x; }; };
+Box? !b = new Box(7);
+if (arg==0) b = null;
+int r = 0;
+if (arg==1) r = b ? b.n : 0;
+if (arg==2) r = r + (b ? b.n : 0);
+return r;

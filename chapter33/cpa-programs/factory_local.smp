@@ -1,0 +1,15 @@
+// PROBE (not verbatim): factory.smp variant with the factory results kept in
+// locals of a function instead of top-level vals (which are fields of the
+// static Test object, i.e. globals). Tests the CALLER_REGION decision.
+struct Thing {
+    i64 x;
+    new Thing = { i64 x -> self.x=x; };
+};
+val read_noInline = { Thing t -> t.x; };
+val make_noInline={i64 x -> new Thing(x);};
+val run = { i64 a ->
+    val first=make_noInline(a);
+    val second=make_noInline(a+1);
+    return read_noInline(first)+read_noInline(second);
+};
+return run(arg);

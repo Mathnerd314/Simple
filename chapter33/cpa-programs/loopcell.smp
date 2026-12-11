@@ -1,0 +1,6 @@
+// Verbatim from Chapter33Test.java, testAllocation2LoopAndPhi.
+struct Cell { Cell? next; i64 x; new Cell = { Cell? n, i64 x -> next=n; self.x=x;}; };
+val read_noInline = { Cell? c -> c ? c.x : 0;};
+Cell? !head = null;
+for(int i=0;i<arg;i++) head = new Cell(head,i);
+return read_noInline(head);

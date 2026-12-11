@@ -1,0 +1,15 @@
+// Verbatim from Chapter33Test.java, testAllocation2SeparateObjectsAndWeakStores.
+struct Thing {
+    i64 x;
+    new Thing = { i64 x -> self.x=x; };
+};
+val read_noInline = { Thing t -> t.x; };
+struct Box { Thing? !child=null; };
+val get_noInline = { Box b -> b.child ? read_noInline(b.child) : 0;};
+val b = new Box;
+val c = new Box;
+b.child = new Thing(arg);
+c.child = new Thing(arg+1);
+int result=get_noInline(b)+get_noInline(c);
+b.child = new Thing(arg+2);
+return result+get_noInline(b);

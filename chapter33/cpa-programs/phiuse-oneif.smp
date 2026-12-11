@@ -1,0 +1,26 @@
+// Phi-CEGAR minimal repro (companion to phiuse.smp): one Box, one
+// use-guard, with the pointer flowing through a Phi at a join.
+//
+//   Box? !b = new Box(7);
+//   if (arg==0) b = null;       // b becomes Phi(new, null) at the join
+//   if (arg==1) r = b.n;        // use under guard X: arg==1 AND b non-null
+//
+// The site's use predicate is (arg==1 AND b non-null). Baseline
+// (cd941a82): the free IS placed after the use (edge 185->204,
+// freeing the join Phi itself), totality passes for that path — but
+// (a) Eval2 crashes in GCM (the free's memOut is rewired into a Store
+// in the join block that also executes on the not-use path — see
+// try2-port-notes.md, phi-CEGAR section), and (b) totality is FALSE
+// overall: the two not-use edges (164->166, the arg!=1 arm, and
+// 184->186, the b-null arm) are SKIPPED "no mem value found at edge",
+// so the object leaks on those paths. The predicate says those edges
+// are not-use edges — the free belongs there too, with the mem flowing
+// on that path.
+//
+// Eval2: arg=0 -> 0, arg=1 -> 7, arg=42 -> 0.
+struct Box { int n; new Box = { int x -> n=x; }; };
+Box? !b = new Box(7);
+if (arg==0) b = null;
+int r = 0;
+if (arg==1) r = b ? b.n : 0;
+return r;

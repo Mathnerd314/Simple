@@ -1,0 +1,10 @@
+// Verbatim from Chapter33Test.java, testAllocation2SharedFactory (THING + body).
+struct Thing {
+    i64 x;
+    new Thing = { i64 x -> self.x=x; };
+};
+val read_noInline = { Thing t -> t.x; };
+val make_noInline={i64 x -> new Thing(x);};
+val first=make_noInline(arg);
+val second=make_noInline(arg+1);
+return read_noInline(first)+read_noInline(second);

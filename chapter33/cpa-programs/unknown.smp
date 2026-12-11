@@ -1,0 +1,4 @@
+// Verbatim from Chapter33Test.java, testAllocation2UnknownBoundary.
+{i64 -> u8[]} native="C";
+val get_noInline={i64 n -> native(n);};
+return get_noInline(arg)#;
