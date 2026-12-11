@@ -991,9 +991,19 @@ public final class CpaFreeInsert {
         sb.append(" memDomFree=").append(defM!=null && fb!=null && dominatesOrEntry(defM, fb));
         // Candidate replacement pointers: Phis the ptr flows into, with
         // their blocks and points-to sets; and the use nodes of the ptr.
+        // Iterative (flowsInto recurses forever on cyclic loop Phis).
         if( ptr!=null ) {
+            Set<Node> flowSet = new HashSet<>(List.of(ptr));
+            Deque<Node> work = new ArrayDeque<>(List.of(ptr));
+            while( !work.isEmpty() ) {
+                Node x = work.pop();
+                for( Node o : x._outputs ) {
+                    if( o instanceof PhiNode && !(o instanceof MemPhiNode) && flowSet.add(o) )
+                        work.add(o);
+                }
+            }
             for( Node n : _all ) {
-                if( n instanceof PhiNode phi && !(phi instanceof MemPhiNode) && flowsInto(ptr, phi) ) {
+                if( n instanceof PhiNode phi && !(phi instanceof MemPhiNode) && flowSet.contains(phi) && phi!=ptr ) {
                     PointsTo.Points p = _code._allocation._pointsTo.getPts(phi);
                     CFGNode pb = cfgOf(phi);
                     sb.append(" phiFlow=#").append(phi._nid).append("@").append(pb==null?-1:pb._nid)
@@ -1003,7 +1013,7 @@ public final class CpaFreeInsert {
             }
             for( Node n : _all ) {
                 Node op = ptrOperand(n, site);
-                if( op!=null && flowsInto(ptr, op) ) {
+                if( op!=null && flowSet.contains(op) ) {
                     CFGNode ub = cfgOf(n);
                     sb.append(" use=").append(n.getClass().getSimpleName()).append("#").append(n._nid)
                       .append("@").append(ub==null?-1:ub._nid).append(" op=#").append(op._nid);
