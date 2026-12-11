@@ -1411,11 +1411,27 @@ public final class CpaFreeInsert {
             Map<CFGNode,Boolean> vmay = mayUseForValue(v, rec.site);
             for( InsertedFree f : vFrees ) {
                 if( f.afterBlock!=null && vmay.getOrDefault(f.afterBlock, false) ) {
+                    // Name the use(s) reachable from the free's after-block.
+                    StringBuilder ub = new StringBuilder();
+                    for( Node n : _all ) {
+                        Node op = ptrOperand(n, rec.site);
+                        if( op==null || !flowsInto(v, op) ) continue;
+                        CFGNode at = cfgOf(n);
+                        if( at!=null && reaches(f.afterBlock, at) )
+                            ub.append(" ").append(n.getClass().getSimpleName()).append("#").append(n._nid)
+                              .append("@").append(at._nid).append("(op#").append(op._nid).append(")");
+                        if( n instanceof CallNode call && call.cend()!=null ) {
+                            CFGNode ce = call.cend();
+                            if( ce!=null && reaches(f.afterBlock, ce) )
+                                ub.append(" CallEnd#").append(ce._nid).append("(call#").append(n._nid).append(")");
+                        }
+                    }
                     t.fail(label, "FREE-BEFORE-USE: value #"+v._nid+" still may-be-used after free at edge "+f.edge
                         + " (afterBlock#"+f.afterBlock._nid+" inLoop="+inLoop(f.afterBlock)
                         + " defBlock#"+defBlock._nid+" inLoop="+inLoop(defBlock)
                         + " afterReachesDef="+reaches(f.afterBlock, defBlock)
-                        + " defReachesAfter="+reaches(defBlock, f.afterBlock)+")");
+                        + " defReachesAfter="+reaches(defBlock, f.afterBlock)
+                        + " reachableUses:"+ub+")");
                     return;
                 }
             }
