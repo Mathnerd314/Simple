@@ -438,6 +438,51 @@ public final class CpaFreeInsert {
         return f!=null && f.in(1)==_code._start;
     }
 
+    // One FreeNode per (pointer value, edge): a call-result value's
+    // points-to set can contain many sites, and every site sharing the
+    // value denotes the same runtime object -- freeing it once per site
+    // is a multi-free of the same object. The first site to insert at
+    // an edge owns the FreeNode; later sites reference it in their own
+    // record (status INSERTED, same free/ptr/afterBlock) so per-site
+    // coverage still sees it. Keyed by pointer value, then edge text
+    // ("from->to", or "fallback@<block>" for the end-of-block fallback).
+    private final Map<Node,Map<String,InsertedFree>> _sharedFrees = new IdentityHashMap<>();
+
+    private void insertSharedOnEdge(SiteRecord rec, PointsTo.Site site, NewNode nnn,
+                                    CpaFree.Decision d, Edge e, Node ptr) {
+        Map<String,InsertedFree> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
+        InsertedFree shared = byEdge.get(e.text());
+        if( shared!=null ) {
+            rec.frees.add(new InsertedFree(d, shared.free, ptr, e.text(), "INSERTED",
+                "shared free at edge "+e.text()+" (first inserted for this value)", shared.afterBlock));
+            return;
+        }
+        int before = rec.frees.size();
+        insertOnEdge(rec, site, nnn, d, e.from(), e.to(), e.text(), ptr);
+        if( rec.frees.size()>before ) {
+            InsertedFree added = rec.frees.get(rec.frees.size()-1);
+            if( added.status.equals("INSERTED") ) byEdge.put(e.text(), added);
+        }
+    }
+
+    private void insertSharedAtBlockEnd(SiteRecord rec, PointsTo.Site site, NewNode nnn,
+                                        CpaFree.Decision d, CFGNode B, Node M, Node ptr, String label) {
+        String key = "fallback@" + (B==null ? -1 : B._nid);
+        Map<String,InsertedFree> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
+        InsertedFree shared = byEdge.get(key);
+        if( shared!=null ) {
+            rec.frees.add(new InsertedFree(d, shared.free, ptr, label, "INSERTED",
+                "shared fallback free (first inserted for this value)", shared.afterBlock));
+            return;
+        }
+        int before = rec.frees.size();
+        insertAtBlockEnd(rec, site, nnn, d, B, M, ptr, label);
+        if( rec.frees.size()>before ) {
+            InsertedFree added = rec.frees.get(rec.frees.size()-1);
+            if( added.status.equals("INSERTED") ) byEdge.put(key, added);
+        }
+    }
+
     // ---- insertion ----------------------------------------------------
 
     private void insertAll() {
@@ -535,11 +580,11 @@ public final class CpaFreeInsert {
             }
             CFGNode B = cfgOf(nnn);
             Node M = memProjOf(nnn);
-            insertAtBlockEnd(rec, site, nnn, d, B, M, ptrFor(nnn), "fallback");
+            insertSharedAtBlockEnd(rec, site, nnn, d, B, M, ptrFor(nnn), "fallback");
             rec.status = "INSERTED";
             return;
         }
-        for( Edge e : edges ) insertOnEdge(rec, site, nnn, d, e.from(), e.to(), e.text(), ptrForEdge(site, nnn, e.from(), e.to()));
+        for( Edge e : edges ) insertSharedOnEdge(rec, site, nnn, d, e, ptrForEdge(site, nnn, e.from(), e.to()));
         rec.status = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED")) ? "INSERTED" : "SKIPPED";
         if( rec.status.equals("SKIPPED") && rec.reclamationNote==null )
             rec.reclamationNote = "all frontier edges skipped (see per-edge notes)";
@@ -592,7 +637,7 @@ public final class CpaFreeInsert {
                     "no function for call-result value", null));
                 continue;
             }
-            List<Edge> vedges = frontierForValue(v, site, vfun);
+            List<Edge> vedges = frontierForValue(v, vfun);
             if( vedges.isEmpty() ) {
                 if( valueEscapes(v, vfun) ) {
                     // Transferred to the caller via Return: no free in
@@ -615,9 +660,9 @@ public final class CpaFreeInsert {
                         "no mem after the call", null));
                     continue;
                 }
-                insertAtBlockEnd(rec, site, nnn, d, vcfg, M, v, "value#"+v._nid+"-fallback");
+                insertSharedAtBlockEnd(rec, site, nnn, d, vcfg, M, v, "value#"+v._nid+"-fallback");
             } else {
-                for( Edge e : vedges ) insertOnEdge(rec, site, nnn, d, e.from(), e.to(), e.text(), v);
+                for( Edge e : vedges ) insertSharedOnEdge(rec, site, nnn, d, e, v);
             }
         }
         boolean anyInserted = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED"));
@@ -749,6 +794,7 @@ public final class CpaFreeInsert {
      *  input leads back to itself). */
     private boolean flowsInto(Node v, Node w) {
         if( v==w ) return true;
+        if( !(w instanceof PhiNode) ) return false;
         Set<Node> seen = new HashSet<>();
         Deque<Node> work = new ArrayDeque<>(List.of(w));
         while( !work.isEmpty() ) {
@@ -833,15 +879,31 @@ public final class CpaFreeInsert {
     }
 
     /** May-use of one VALUE (not one site): CFG nodes from which a use
-     *  of value v is reachable. A use of v is a use-node of the site
-     *  whose pointer operand v flows into. A Call use also counts at its
-     *  CallEnd (the callee reads the argument during the call). */
-    private Map<CFGNode,Boolean> mayUseForValue(Node v, PointsTo.Site site) {
+     *  of value v is reachable. UNION semantics: a use counts if ANY
+     *  pointer input of the use node has v flowing into it, regardless
+     *  of which site the use is attributed to. A call-result value's
+     *  points-to set can contain many sites, and every site sharing
+     *  the value denotes the SAME runtime object; the value's lifetime
+     *  ends at its last use over all of them, and one free covers all
+     *  sharing sites. (The per-site filter previously used here made
+     *  each site free the same value independently -- a multi-free.)
+     *  A FreeNode is a kill, not a read: it is not counted as a use,
+     *  or a second free downstream would look like a use-after-free
+     *  and the frontier would be pushed past an earlier free. A Call
+     *  use also counts at its CallEnd (the callee reads the argument
+     *  during the call). */
+    private Map<CFGNode,Boolean> mayUseForValue(Node v) {
         Stats.mayUseForValueCalls++;
         Set<CFGNode> useLocs = new HashSet<>();
         for( Node n : _all ) {
-            Node op = ptrOperand(n, site);
-            if( op==null || !flowsInto(v, op) ) continue;
+            if( n instanceof FreeNode ) continue;
+            boolean usesV = false;
+            for( int i=0; i<n.nIns(); i++ ) {
+                Node x = n.in(i);
+                if( x==null || !(x._type instanceof TypeMemPtr) ) continue;
+                if( flowsInto(v, x) ) { usesV = true; break; }
+            }
+            if( !usesV ) continue;
             CFGNode at = cfgOf(n);
             if( at!=null ) useLocs.add(at);
             if( n instanceof CallNode call && call.cend()!=null ) useLocs.add(call.cend());
@@ -867,9 +929,9 @@ public final class CpaFreeInsert {
      *  hand the caller a freed pointer; the free belongs on the
      *  caller's call-result value instead (which findCallResultValues
      *  picks up separately). */
-    private List<Edge> frontierForValue(Node v, PointsTo.Site site, FunNode vfun) {
+    private List<Edge> frontierForValue(Node v, FunNode vfun) {
         Stats.frontierForValueCalls++;
-        Map<CFGNode,Boolean> may = mayUseForValue(v, site);
+        Map<CFGNode,Boolean> may = mayUseForValue(v);
         List<Edge> out = new ArrayList<>();
         for( CFGNode c : _cfg ) {
             if( !may.get(c) || funOf(c)!=vfun ) continue;
@@ -1408,7 +1470,7 @@ public final class CpaFreeInsert {
                     + (leakBlock2 instanceof ReturnNode ? "Return#"+leakBlock2._nid : leakBlock2.getClass().getSimpleName()+"#"+leakBlock2._nid) + ")");
                 return;
             }
-            Map<CFGNode,Boolean> vmay = mayUseForValue(v, rec.site);
+            Map<CFGNode,Boolean> vmay = mayUseForValue(v);
             for( InsertedFree f : vFrees ) {
                 if( f.afterBlock!=null && vmay.getOrDefault(f.afterBlock, false) ) {
                     // Name the use(s) reachable from the free's after-block.
