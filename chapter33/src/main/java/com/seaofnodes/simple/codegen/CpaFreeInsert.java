@@ -919,11 +919,48 @@ public final class CpaFreeInsert {
      *  unproven: record it SKIPPED and return false. */
     private boolean placeable(SiteRecord rec, CpaFree.Decision d, String edgeText,
                               Node ptr, Node mem, Node ctrlNode) {
+        return placeable(rec, d, edgeText, ptr, mem, ctrlNode, null);
+    }
+
+    /** Diagnostic dump for a non-placeable edge: node kinds and block
+     *  ids of the pointer, mem and free block, plus whether the
+     *  allocation block dominates the free block. Gated on
+     *  CPA_DOM_DIAG=1. Temporary: remove once the fix lands. */
+    private void domDiag(NewNode nnn, String edgeText, Node ptr, Node mem, CFGNode fb) {
+        if( !"1".equals(System.getenv("CPA_DOM_DIAG")) ) return;
+        CFGNode allocB = nnn==null ? null : cfgOf(nnn);
+        StringBuilder sb = new StringBuilder("DOM_DIAG site#"+(nnn==null?-1:nnn._nid)+" edge="+edgeText);
+        sb.append(" allocB=").append(allocB==null?-1:allocB._nid).append("(").append(allocB==null?"?":allocB.getClass().getSimpleName()).append(")");
+        sb.append(" allocDomFree=").append(allocB!=null && fb!=null && dominates(allocB, fb));
+        sb.append(" freeB=").append(fb==null?-1:fb._nid).append("(").append(fb==null?"?":fb.getClass().getSimpleName()).append(")");
+        sb.append(" ptr=").append(ptr==null?-1:ptr._nid).append("(").append(ptr==null?"?":ptr.getClass().getSimpleName()).append(")");
+        CFGNode defP = ptr==null ? null : cfgOf(ptr);
+        sb.append(" ptrDefB=").append(defP==null?-1:defP._nid).append("(").append(defP==null?"?":defP.getClass().getSimpleName()).append(")");
+        sb.append(" ptrDomFree=").append(defP!=null && fb!=null && dominatesOrEntry(defP, fb));
+        if( ptr instanceof PhiNode phi ) {
+            sb.append(" ptrPhiIns=[");
+            for( int i=1; i<phi.nIns(); i++ ) {
+                Node in = phi.in(i);
+                CFGNode ib = in==null ? null : cfgOf(in);
+                sb.append(i).append(":").append(in==null?-1:in._nid).append("@").append(ib==null?-1:ib._nid).append(" ");
+            }
+            sb.append("]");
+        }
+        sb.append(" mem=").append(mem==null?-1:mem._nid).append("(").append(mem==null?"?":mem.getClass().getSimpleName()).append(")");
+        CFGNode defM = mem==null ? null : cfgOf(mem);
+        sb.append(" memDefB=").append(defM==null?-1:defM._nid).append("(").append(defM==null?"?":defM.getClass().getSimpleName()).append(")");
+        sb.append(" memDomFree=").append(defM!=null && fb!=null && dominatesOrEntry(defM, fb));
+        System.err.println(sb);
+    }
+
+    private boolean placeable(SiteRecord rec, CpaFree.Decision d, String edgeText,
+                              Node ptr, Node mem, Node ctrlNode, NewNode nnn) {
         CFGNode fb = ctrlNode instanceof CFGNode c ? headOf(c) : null;
         CFGNode defP = ptr==null ? null : cfgOf(ptr);
         CFGNode defM = mem==null ? null : cfgOf(mem);
         if( fb!=null && defP!=null && dominatesOrEntry(defP, fb)
             && (defM==null || dominatesOrEntry(defM, fb)) ) return true;
+        domDiag(nnn, edgeText, ptr, mem, fb);
         rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
             "free not placeable here: pointer/mem def does not dominate free block"
             + " (free#" + (fb==null ? -1 : fb._nid)
@@ -961,7 +998,7 @@ public final class CpaFreeInsert {
                 return;
             }
             M = term.in(1);
-            if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(B)) ) return;
+            if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(B), nnn) ) return;
             free = new FreeNode(nnn, ctrlFor(B), M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
@@ -977,7 +1014,7 @@ public final class CpaFreeInsert {
                     "Region has no input equal to the edge source", null));
                 return;
             }
-            if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(B)) ) return;
+            if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(B), nnn) ) return;
             free = new FreeNode(nnn, ctrlFor(B), M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
@@ -995,7 +1032,7 @@ public final class CpaFreeInsert {
         } else if( s.in(0)==c && c.blockHead() && !(c instanceof CallEndNode) ) {
             // A CallEnd is a blockHead but tuple-typed: it falls through
             // to the next branch, where the free goes after its CProj.
-            if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(c)) ) return;
+            if( !placeable(rec, d, edgeText, ptr, M, ctrlFor(c), nnn) ) return;
             free = new FreeNode(nnn, ctrlFor(c), M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
@@ -1020,7 +1057,7 @@ public final class CpaFreeInsert {
                     "successor block has no control successor", null));
                 return;
             }
-            if( !placeable(rec, d, edgeText, ptr, M, fc) ) return;
+            if( !placeable(rec, d, edgeText, ptr, M, fc, nnn) ) return;
             free = new FreeNode(nnn, fc, M, ptr).init();
             cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
             ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
@@ -1092,7 +1129,7 @@ public final class CpaFreeInsert {
                 return;
             }
         }
-        if( !placeable(rec, d, label, ptr, M, freeCtrl) ) return;
+        if( !placeable(rec, d, label, ptr, M, freeCtrl, nnn) ) return;
         FreeNode free = new FreeNode(nnn, freeCtrl, M, ptr).init();
         CallEndNode cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
         CProjNode ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
