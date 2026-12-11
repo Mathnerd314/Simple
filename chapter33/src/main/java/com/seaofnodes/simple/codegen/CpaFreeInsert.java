@@ -181,6 +181,16 @@ public final class CpaFreeInsert {
          *  insertion on a fresh CodeGen if scheduling the
          *  transformed graph fails. */
         public Refinements refs = new Refinements();
+        /** Scheduled-order check verdict (CpaSchedCheck), filled by
+         *  the driver after Eval2 on the final graph: violation
+         *  texts, empty when clean. Null when scheduling the
+         *  transformed graph failed (schedCheckNote says why) --
+         *  the check is then unavailable, not passed. */
+        public List<String> schedViolations;
+        public String schedCheckNote;
+        /** Site -> recorded use nodes, for the scheduled-order
+         *  check (CpaFree.useNodes at insertion time). */
+        public Map<PointsTo.Site,Set<Node>> useNodes = Map.of();
         RunResult(int mode, List<CpaFree.Decision> ds, List<SiteRecord> ss, TotalityResult t) {
             this.mode=mode; decisions=ds; sites=ss; totality=t;
         }
@@ -429,6 +439,7 @@ public final class CpaFreeInsert {
         if( CpaFree.Stats.on() )
             System.err.println("INSERT_STATS mode=" + mode + " ms checkTotality=" + tCheck + " " + Stats.summary());
         RunResult r = new RunResult(mode, e._cpa.decisions(), e._sites, t);
+        r.useNodes = e._cpa.useNodes();
         r.graphBefore = graphBefore;
         r.graphAfter = graphAfter;
         r.ambiguity = ambiguity;
@@ -3699,16 +3710,46 @@ public final class CpaFreeInsert {
             System.out.println("Eval2 failed: " + e);
             e.printStackTrace(System.out);
         }
-        // C listing, after: schedule the transformed graph only now,
-        // after totality and Eval2, so scheduling cannot perturb
-        // any decision, count, or the Eval2 result. If scheduling
-        // the transformed graph throws (GCM has crashed on such
-        // graphs before), report it in the listing header and fall
-        // back to a fresh CodeGen with insertion re-run under the
-        // final refinements, rendered unscheduled.
+        // Scheduled-order check + C listing, after: schedule the
+        // transformed graph only now, after totality and Eval2, so
+        // scheduling cannot perturb any decision, count, or the
+        // Eval2 result. The check (CpaSchedCheck) runs whether or
+        // not the listing was requested: a use scheduling after
+        // its site's free, on a path through the free, is a
+        // use-after-free the graph-level totality checker cannot
+        // see. If scheduling the transformed graph throws (GCM
+        // has crashed on such graphs before), the check reports
+        // itself unavailable and the listing falls back to a fresh
+        // CodeGen with insertion re-run under the final
+        // refinements, rendered unscheduled.
+        Throwable schedFail = null;
+        try {
+            code.driver(CodeGen.Phase.LocalSched);
+            r.schedViolations = CpaSchedCheck.check(code, r.sites, r.useNodes);
+        } catch( Throwable t ) {
+            schedFail = t;
+            r.schedCheckNote = "scheduling transformed graph failed (" + t + ")";
+        }
+        if( r.schedViolations!=null ) {
+            System.out.println("scheduled-order check: " + r.schedViolations.size()
+                + " violation(s)");
+            int shown = 0;
+            for( String v : r.schedViolations ) {
+                if( shown++>=20 ) {
+                    System.out.println("  ... and " + (r.schedViolations.size()-20) + " more");
+                    break;
+                }
+                System.out.println("  SCHED-FAIL " + v);
+            }
+        } else {
+            System.out.println("scheduled-order check: unavailable -- " + r.schedCheckNote);
+        }
         if( clisting ) {
             r.cBefore = cBefore;
-            r.cAfter = captureAfterListing(src, sysdir, mode, r, code);
+            r.cAfter = schedFail==null
+                ? CpaCListing.captureScheduled(code,
+                    "after free insertion (mode " + mode + ")")
+                : captureAfterListing(src, sysdir, mode, r, code, schedFail);
         }
         return r;
     }
@@ -3733,25 +3774,25 @@ public final class CpaFreeInsert {
         }
     }
 
+    /** After-listing fallback when scheduling the transformed
+     *  graph threw (the caller already tried, for the
+     *  scheduled-order check): re-run insertion on a fresh CodeGen
+     *  under the final refinements, rendered unscheduled. */
     private static CpaCListing.Capture captureAfterListing(String src, String sysdir,
-                                                           int mode, RunResult r, CodeGen code) {
+                                                           int mode, RunResult r, CodeGen code,
+                                                           Throwable schedFail) {
         String title = "after free insertion (mode " + mode + ")";
         try {
-            code.driver(CodeGen.Phase.LocalSched);
-            return CpaCListing.captureScheduled(code, title);
-        } catch( Throwable t ) {
-            try {
-                CodeGen fresh = freshCodeGen(src, sysdir);
-                fresh.driver(CodeGen.Phase.Allocation);
-                run(fresh, mode, r.refs, false);
-                return CpaCListing.capture(fresh, title,
-                    "scheduling transformed graph failed (" + t
-                    + "); FALLBACK unscheduled order, insertion re-run on fresh graph");
-            } catch( Throwable t2 ) {
-                return CpaCListing.capture(code, title,
-                    "scheduling failed (" + t + ") and fallback re-run failed (" + t2
-                    + "); FALLBACK unscheduled order on transformed graph");
-            }
+            CodeGen fresh = freshCodeGen(src, sysdir);
+            fresh.driver(CodeGen.Phase.Allocation);
+            run(fresh, mode, r.refs, false);
+            return CpaCListing.capture(fresh, title,
+                "scheduling transformed graph failed (" + schedFail
+                + "); FALLBACK unscheduled order, insertion re-run on fresh graph");
+        } catch( Throwable t2 ) {
+            return CpaCListing.capture(code, title,
+                "scheduling failed (" + schedFail + ") and fallback re-run failed (" + t2
+                + "); FALLBACK unscheduled order on transformed graph");
         }
     }
 }
