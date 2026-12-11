@@ -139,6 +139,11 @@ public final class CpaFreeInsert {
          *  (per-(site, frontier edge) classification; see
          *  CpaEdgeAmbiguity). Null only if detection did not run. */
         public CpaEdgeAmbiguity.AmbiguityReport ambiguity;
+        /** Edge-CEGAR If-mem: case-4 edge mems supplied by the
+         *  predecessor walk this run (how many no-mem edges the
+         *  walk unblocked at the mem-lookup level; placeable() may
+         *  still refuse some). */
+        public int memWalkUnblocked;
         /** The CodeGen this result was computed on (the transformed
          *  graph), so the driver can TypeCheck/Eval2 the refined graph. */
         public CodeGen code;
@@ -347,6 +352,7 @@ public final class CpaFreeInsert {
             System.err.println("INSERT_STATS mode=" + mode + " ms checkTotality=" + tCheck + " " + Stats.summary());
         RunResult r = new RunResult(mode, e._cpa.decisions(), e._sites, t);
         r.ambiguity = ambiguity;
+        r.memWalkUnblocked = e._memWalkUnblocked;
         r.freeCount = e.countFrees();
         for( SiteRecord s : e._sites ) {
             switch( s.status ) {
@@ -1340,7 +1346,51 @@ public final class CpaFreeInsert {
         if( v instanceof ProjNode p && p.in(0) instanceof CallEndNode ce
             && ce.in(0) instanceof FreeNode f && f.in(0) instanceof CFGNode c )
             return headOf(c);
+        // Edge-CEGAR: GCM-consistent definition block for a floating
+        // value. GlobalCodeMotion._schedEarly schedules a node with no
+        // ctrl, or any MemOp, at the deepest of its inputs' blocks
+        // (its ctrl, if any, is only a floor) -- NOT where cfgOf's
+        // input walk lands. That walk can reach Start through a
+        // constant input, so a floating field load (e.g. Load#31469,
+        // the aryu8 buffer load, in(0)==null) looks like it dominates
+        // everywhere while GCM schedules it at its deepest input's
+        // block (CallEnd#373, idepth 50) and refuses a free on an arm
+        // that block does not dominate: _doSchedLate's
+        // early.dominates(lca) assert fails, and with asserts off the
+        // idom walk in find_anti_dep runs past the top (NPE). The
+        // free at 199->200 / 265->266 using that load as ptr is the
+        // case: domLCA(#200,#266) is If#199, which #373 does not
+        // dominate, while #407 (dominated by #373) schedules fine.
+        // So for such values the def block is the deepest-input
+        // block; placeable() then correctly reports the arm edges
+        // unplaceable (advance may still find a downstream edge).
+        if( v instanceof MemOpNode || (v.nIns()==0 || v.in(0)==null) ) {
+            CFGNode early = gcmEarly(v, new HashSet<>());
+            if( early!=null ) return early;
+        }
         return cfgOf(v);
+    }
+
+    /** Deepest-input block of v, mirroring GlobalCodeMotion._schedEarly:
+     *  the block of v's ctrl if any, else the deepest block among v's
+     *  inputs (recursing into floating inputs, whose own block is
+     *  likewise their deepest input). Null when no input resolves to
+     *  a block. */
+    private CFGNode gcmEarly(Node v, Set<Node> seen) {
+        if( v==null || !seen.add(v) ) return null;
+        if( v instanceof CFGNode c ) return headOf(c);
+        CFGNode early = null;
+        if( v.nIns()>0 && v.in(0) instanceof CFGNode c ) early = headOf(c);
+        for( int i=1; i<v.nIns(); i++ ) {
+            Node in = v.in(i);
+            if( in==null ) continue;
+            CFGNode c = null;
+            if( in instanceof CFGNode ic ) c = headOf(ic);
+            else if( in.nIns()>0 && in.in(0) instanceof CFGNode ic ) c = headOf(ic);
+            else c = gcmEarly(in, seen);
+            if( c!=null && (early==null || c.idepth() > early.idepth()) ) early = c;
+        }
+        return early;
     }
 
     /** Pointer operand of a use of the site in block b, if any. A use
@@ -1524,6 +1574,19 @@ public final class CpaFreeInsert {
         return memAtEndOfBlock(b, null);
     }
 
+    /** Edge-CEGAR If-mem counter: case-4 mem lookups whose value
+     *  came from the predecessor walk below (per run). */
+    private int _memWalkReturns;
+    private int _memWalkUnblocked;
+    /** Case-4 mem via the predecessor walk (counted per outermost
+     *  lookup from memAtEdge). */
+    private Node memAtEndOfBlockCounted(CFGNode b, CFGNode forSucc) {
+        int before = _memWalkReturns;
+        Node m = memAtEndOfBlock(b, forSucc);
+        if( m!=null && _memWalkReturns>before ) _memWalkUnblocked++;
+        return m;
+    }
+
     /** The mem value live at the END of block b, on the edge to
      *  `forSucc` (null = any successor, the old behavior). The
      *  successor-Region MemPhi shortcut below is the subtle part: the
@@ -1549,6 +1612,13 @@ public final class CpaFreeInsert {
      *  is ordered after the stores feeding that partition, not after
      *  every store in the block. The totality checker is the backstop. */
     private Node memAtEndOfBlock(CFGNode b, CFGNode forSucc) {
+        return memAtEndOfBlock(b, forSucc,
+            Collections.newSetFromMap(new IdentityHashMap<>()), 0);
+    }
+
+    /** Worker with a visited set + depth cap for the predecessor
+     *  walk (see the empty-producers branch). */
+    private Node memAtEndOfBlock(CFGNode b, CFGNode forSucc, Set<CFGNode> seen, int depth) {
         if( b==null ) return null;
         CFGNode head = headOf(b);
         if( forSucc==null || forSucc instanceof RegionNode ) {
@@ -1594,6 +1664,40 @@ public final class CpaFreeInsert {
                 if( n instanceof LoadNode || n instanceof StoreNode || n instanceof CallNode
                     || n instanceof ReturnNode || n instanceof NewNode ) {
                     if( n.nIns()>1 && n.in(1)!=null ) return n.in(1);
+                }
+            }
+            // Edge-CEGAR If-mem (corrected (B)): the block has no mem
+            // producer and no mem-using node, so the mem live at its
+            // end is the mem flowing INTO it -- the end mem of its
+            // (unique) predecessor block. This is what unblocks
+            // If->CProj edges like 199->200 in main: the If's block
+            // has no mem node of its own, but its predecessor (the
+            // CallEnd whose mem Proj #192 feeds the block) does.
+            // The task's first form of (B) -- "the If's mem input" --
+            // is wrong and was NOT implemented: IfNode.in(1) is the
+            // boolean predicate (verified by probe: pred #198 is an
+            // LT of type bool), not a mem input; If has no mem input
+            // at all. The walk is the correction, and it is a sound
+            // lookup of a value the predecessor defines, so it is
+            // always-on like case 4, not a knob -- placeable() stays
+            // the guard that the mem actually dominates the free's
+            // block. Only a UNIQUE same-function predecessor
+            // qualifies: a join's incoming mem is its MemPhi
+            // (handled above), and a cross-function predecessor's mem
+            // is out of scope here. Bounded by depth + visited set.
+            if( depth < 64 && seen.add(head) ) {
+                List<CFGNode> ps = _pred.getOrDefault(head, List.of());
+                FunNode fun = funOf(head);
+                CFGNode unique = null;
+                for( CFGNode p : ps ) {
+                    if( fun!=null && funOf(p)!=fun ) continue;
+                    if( p==head ) continue;
+                    if( unique!=null ) { unique = null; break; }
+                    unique = p;
+                }
+                if( unique!=null ) {
+                    Node pm = memAtEndOfBlock(unique, null, seen, depth+1);
+                    if( pm!=null ) { _memWalkReturns++; return pm; }
                 }
             }
             return null;
@@ -1687,7 +1791,10 @@ public final class CpaFreeInsert {
         // undominated-placement crash). The edge stays SKIPPED instead.
         // A MemJoin of single-block producers (e.g. #29848: a Proj
         // plus Stores in one block) is fine and still returned.
-        Node m = memAtEndOfBlock(c, s);
+        // (Counted: the predecessor walk inside memAtEndOfBlock is
+        // what unblocks the If->CProj no-mem edges; _memWalkUnblocked
+        // reports how many edge mems it supplied this run.)
+        Node m = memAtEndOfBlockCounted(c, s);
         if( m instanceof MemJoinNode mj ) {
             for( int i=0; i<mj.nIns(); i++ ) {
                 Node in = mj.in(i);
@@ -2971,7 +3078,8 @@ public final class CpaFreeInsert {
         System.out.println("FreeNodes in graph: " + r.freeCount
             + " | heap+free sites: " + r.heapSites + " | refined: " + r.refinedSites
             + " | unsupported: " + r.unsupportedSites + " | skipped: " + r.skippedSites
-            + " | transferred: " + r.transferredSites);
+            + " | transferred: " + r.transferredSites
+            + " | If-mem walk unblocked: " + r.memWalkUnblocked + " edge mem(s)");
         if( r.ambiguity!=null ) {
             System.out.println(r.ambiguity.summary());
             int shown = 0;
