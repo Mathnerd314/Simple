@@ -663,38 +663,51 @@ public final class CpaFreeInsert {
         CFGNode allocCfg = cfgOf(nnn);
         FunNode siteFun = allocCfg==null ? null : funOf(allocCfg);
 
-        // Frontier edges in the allocating function only -- unless the
-        // CEGAR loop refined this site to cross-function placement
-        // (crossFun): then edges in the allocating function plus its
-        // transitive callers are allowed. Edges in a callee are still
+        // Frontier edges, split by construction into in-function edges
+        // and cross-function (caller) edges. The analysis's frontier is
+        // whole-program: a site whose object escapes via Return (directly,
+        // or stored into a field of a returned object, e.g. _grow's
+        // buffer) has its death in its CALLERS, not in its own function.
+        // The old code only ever tried in-function edges, and the CEGAR
+        // loop recovered caller edges as a *refinement* after a failed
+        // run. That is backwards: the frontier itself says where the
+        // object dies, so caller edges are tried by construction --
+        // first the in-function edges, then (only if none of them
+        // placed a free) the caller edges. Edges in a callee are still
         // never insertion points: a frontier edge in a callee is a use
-        // of a parameter pointing at the site, and the free belongs in
-        // the caller after the call returns. (A cross-function edge is
-        // exactly that: the object outlives the allocating function,
-        // so its death is in a caller.)
-        Set<FunNode> allowed = null;
-        if( _refs.crossFun.contains(nnn._nid) && siteFun!=null ) {
-            allowed = new HashSet<>(transitiveCallers(siteFun));
-            allowed.add(siteFun);
+        // of a parameter, and the free belongs in the caller after the
+        // call returns. Edges out of Start (2->X, function entries)
+        // are dropped as before: no pointer is in scope there.
+        // (CEGAR's crossFun knob is subsumed by this for site edges;
+        // it is retained for the factory-value path, which still gates
+        // on valueCrossFun.)
+        Set<FunNode> callerSet = null;
+        if( siteFun!=null ) {
+            callerSet = new HashSet<>(transitiveCallers(siteFun));
+            callerSet.add(siteFun);
         }
-        List<Edge> edges = new ArrayList<>();
-        for( String fe : d.frontier ) {
+        List<Edge> inFunEdges = new ArrayList<>();
+        List<Edge> crossEdges = new ArrayList<>();
+        for( String fe : d.guardedFrontier ) {
             int arrow = fe.indexOf("->");
             int fromNid = Integer.parseInt(fe.substring(0, arrow));
             String toS = fe.substring(arrow+2);
             Node fromN = _byNid.get(fromNid);
             if( !(fromN instanceof CFGNode from) ) continue;
-            if( allowed==null ) {
-                if( funOf(from)!=siteFun ) continue;       // other function, or Start/StartCU (fun null)
-            } else if( !allowed.contains(funOf(from)) ) continue;
-            if( toS.equals("end") ) { edges.add(new Edge(from, null, fe)); continue; }
+            FunNode ff = funOf(from);
+            if( toS.equals("end") ) {
+                if( ff==siteFun ) inFunEdges.add(new Edge(from, null, fe));
+                else if( callerSet!=null && callerSet.contains(ff) ) crossEdges.add(new Edge(from, null, fe));
+                continue;
+            }
             Node toN = _byNid.get(Integer.parseInt(toS));
             if( !(toN instanceof CFGNode to) ) continue;
-            if( allowed==null ) {
-                if( funOf(to)!=siteFun ) continue;
-            } else if( !allowed.contains(funOf(to)) ) continue;
-            edges.add(new Edge(from, to, fe));
+            FunNode tf = funOf(to);
+            if( ff==siteFun && tf==siteFun ) inFunEdges.add(new Edge(from, to, fe));
+            else if( callerSet!=null && callerSet.contains(ff) && callerSet.contains(tf) )
+                crossEdges.add(new Edge(from, to, fe));
         }
+        List<Edge> edges = inFunEdges;
 
         // Uses of this site inside its own function? The fallback (free
         // right after the allocation) is only sound when there are none.
@@ -749,13 +762,8 @@ public final class CpaFreeInsert {
         // places the most-recent instance's free.
         if( _refs.oldFree.contains(nnn._nid) ) insertOldFree(rec, site, nnn, d);
 
-        if( edges.isEmpty() ) {
+        if( edges.isEmpty() && !usesInFun ) {
             // Never used in its own function: free right after the allocation.
-            if( usesInFun ) {
-                rec.status = "SKIPPED";
-                rec.reclamationNote = "uses in own function but no in-function frontier edge; not inserted (needs statement-level frontier)";
-                return;
-            }
             CFGNode B = cfgOf(nnn);
             Node M = memProjOf(nnn);
             insertSharedAtBlockEnd(rec, site, nnn, d, B, M, ptrFor(nnn), "fallback");
@@ -763,9 +771,19 @@ public final class CpaFreeInsert {
             return;
         }
         for( Edge e : edges ) insertSharedOnEdge(rec, site, nnn, d, e, ptrForEdge(site, nnn, e.from(), e.to()));
-        rec.status = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED")) ? "INSERTED" : "SKIPPED";
+        boolean anyInserted = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED"));
+        if( !anyInserted && !crossEdges.isEmpty() ) {
+            // By construction, not by counterexample: no in-function
+            // edge placed a free, so the object outlives this function
+            // and its death is in a caller. Try the caller frontier
+            // edges (the CEGAR loop used to be the only route here).
+            for( Edge e : crossEdges )
+                insertSharedOnEdge(rec, site, nnn, d, e, ptrForEdge(site, nnn, e.from(), e.to()));
+            anyInserted = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED"));
+        }
+        rec.status = anyInserted ? "INSERTED" : "SKIPPED";
         if( rec.status.equals("SKIPPED") && rec.reclamationNote==null )
-            rec.reclamationNote = "all frontier edges skipped (see per-edge notes)";
+            rec.reclamationNote = "in-function and caller frontier edges all skipped (see per-edge notes)";
     }
 
     /** Is this site returned from a non-main function? Then the object
@@ -1271,25 +1289,46 @@ public final class CpaFreeInsert {
      *  chain is ambiguous (more than one sink) or empty. Used by the
      *  CEGAR mem-edge refinement and by the OLD-instance free. */
     private Node memAtEndOfBlock(CFGNode b) {
+        return memAtEndOfBlock(b, null);
+    }
+
+    /** The mem value live at the END of block b, on the edge to
+     *  `forSucc` (null = any successor, the old behavior). The
+     *  successor-Region MemPhi shortcut below is the subtle part: the
+     *  mem that flows out of b into a successor Region is that
+     *  Region's MemPhi input for b -- but ONLY for that Region. The
+     *  old code took the FIRST successor Region's MemPhi input
+     *  regardless of which edge the free sits on, and for a loop head
+     *  that can be the loop-EXIT Region's input: post-loop mem, whose
+     *  definition does not dominate a block inside the loop. A free
+     *  threaded through post-loop mem crashes GCM (find_anti_dep walks
+     *  an idom chain past the def block to null -- edge 7480->7482,
+     *  mem MemJoin#7567). So: when the edge's successor IS a Region,
+     *  only that Region's MemPhi input is used; when it is NOT a
+     *  Region (e.g. an If -&gt; CProj edge), the shortcut is skipped
+     *  entirely and only the block's own producers / incoming mem are
+     *  used. A loop head can carry SEVERAL MemPhis (parallel mem
+     *  partitions, e.g. loopcell's head has four, whose backedge inputs
+     *  are MemJoin#273, Constant#271, MemJoin#277 and Store#196);
+     *  they disagree, so there is no single "the" end mem. Follow
+     *  memAtEdge case 2's convention and take the FIRST MemPhi's
+     *  input -- the same approximation the rest of the pass already
+     *  uses for Region successors. It is an approximation: the free
+     *  is ordered after the stores feeding that partition, not after
+     *  every store in the block. The totality checker is the backstop. */
+    private Node memAtEndOfBlock(CFGNode b, CFGNode forSucc) {
         if( b==null ) return null;
         CFGNode head = headOf(b);
-        // The mem that flows OUT of b: the MemPhi input for b in a
-        // successor Region. A loop head can carry SEVERAL MemPhis
-        // (parallel mem partitions, e.g. loopcell's head has four,
-        // whose backedge inputs are MemJoin#273, Constant#271,
-        // MemJoin#277 and Store#196); they disagree, so there is no
-        // single "the" end mem. Follow memAtEdge case 2's convention
-        // and take the FIRST MemPhi's input -- the same approximation
-        // the rest of the pass already uses for Region successors.
-        // It is an approximation: the free is ordered after the
-        // stores feeding that partition, not after every store in
-        // the block. The totality checker is the backstop.
-        for( CFGNode s : _succ.getOrDefault(head, List.of()) ) {
-            if( !(s instanceof RegionNode r) ) continue;
-            for( Node o : new ArrayList<>(r._outputs) ) {
-                if( o instanceof MemPhiNode phi ) {
-                    for( int i=1; i<phi.nIns(); i++ ) {
-                        if( r.in(i)==head && phi.in(i)!=null ) return phi.in(i);
+        if( forSucc==null || forSucc instanceof RegionNode ) {
+            List<CFGNode> succs = forSucc instanceof RegionNode
+                ? List.of(forSucc) : _succ.getOrDefault(head, List.of());
+            for( CFGNode s : succs ) {
+                if( !(s instanceof RegionNode r) ) continue;
+                for( Node o : new ArrayList<>(r._outputs) ) {
+                    if( o instanceof MemPhiNode phi ) {
+                        for( int i=1; i<phi.nIns(); i++ ) {
+                            if( r.in(i)==head && phi.in(i)!=null ) return phi.in(i);
+                        }
                     }
                 }
             }
@@ -1353,9 +1392,10 @@ public final class CpaFreeInsert {
         return memAtEdge(c, s, null);
     }
 
-    /** Same, with the CEGAR mem-edge refinement: when `edgeKey` is a
-     *  refined "siteNid:edgeText" key, a 4th case applies -- the mem at
-     *  the end of the predecessor block (see memAtEndOfBlock). */
+    /** Same, with the end-of-predecessor-block mem as a 4th case (see
+     *  below): promoted from a CEGAR-gated refinement to an always-on
+     *  lookup -- `edgeKey` is retained for call-site compatibility and
+     *  no longer gates anything. */
     private Node memAtEdge(CFGNode c, CFGNode s, String edgeKey) {
         // 0. CallEnd successor: the mem produced by the call (its mem
         // Proj, idx1). This is the mem version a free placed just after
@@ -1393,14 +1433,37 @@ public final class CpaFreeInsert {
                 // branch is dropped rather than ported.
             }
         }
-        // 4. CEGAR refinement (gated per edge): the mem at the end of
-        // the predecessor block. The first three cases look at the
-        // successor; when the successor carries no mem input of its
-        // own, the edge's mem version is the last mem produced in the
-        // predecessor block.
-        if( edgeKey!=null && _refs.memEdges.contains(edgeKey) )
-            return memAtEndOfBlock(c);
-        return null;
+        // 4. The mem at the end of the predecessor block. The first
+        // three cases look at the successor; when the successor carries
+        // no mem input of its own, the edge's mem version is the last
+        // mem produced in the predecessor block. This used to be a
+        // CEGAR-gated refinement (memEdges); it is a sound lookup of a
+        // value the predecessor defines, so it is on by construction
+        // now -- placeable() below stays the guard that the mem (and
+        // the pointer) actually dominate the free's block. The CEGAR
+        // memEdges knob is retained but no longer gates anything.
+        // The lookup is successor-aware (see memAtEndOfBlock): the
+        // mem must be the version live on THIS edge, not the first
+        // successor Region's MemPhi input.
+        // GCM-safety guard: never return a MemJoin of loop-head mem
+        // partitions as an edge mem. Such a join (e.g. MemJoin#7567
+        // at 7480->7482, joining the loop head's MemPhis) has no
+        // single defining block inside the loop body: its value is
+        // per-iteration, and a free in the body threaded through it
+        // crashes GCM's find_anti_dep (its anti-dep walk runs off the
+        // idom chain to null -- the same failure class as the Dec 10
+        // undominated-placement crash). The edge stays SKIPPED instead.
+        // A MemJoin of single-block producers (e.g. #29848: a Proj
+        // plus Stores in one block) is fine and still returned.
+        Node m = memAtEndOfBlock(c, s);
+        if( m instanceof MemJoinNode mj ) {
+            for( int i=0; i<mj.nIns(); i++ ) {
+                Node in = mj.in(i);
+                if( in instanceof MemPhiNode phi && phi.region() instanceof LoopNode )
+                    return null;
+            }
+        }
+        return m;
     }
 
     /** Rewire downstream uses of mem M to the free's mem output, on paths
