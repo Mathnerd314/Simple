@@ -3840,6 +3840,15 @@ public final class CpaFreeInsert {
         }
     }
 
+    /** Public entry for tests (CpaFreeTest): one mode end to end on a
+     *  source string -- CEGAR loop, insertion, totality, Eval2, and
+     *  the scheduled-order check -- exactly as the driver runs it,
+     *  minus graph/C-listing output. sysdir null for no stdlib, else
+     *  the sys source directory (e.g. "src/main/smp" from chapter33). */
+    public static RunResult runProgram(String src, long arg, String sysdir, int mode) throws Exception {
+        return runOne(src, arg, sysdir, mode, true, false, false);
+    }
+
     private static RunResult runOne(String src, long arg, String sysdir, int mode) throws Exception {
         return runOne(src, arg, sysdir, mode, true, false, false);
     }
