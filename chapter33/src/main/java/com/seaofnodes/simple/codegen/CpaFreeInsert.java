@@ -965,7 +965,7 @@ public final class CpaFreeInsert {
      *  ids of the pointer, mem and free block, plus whether the
      *  allocation block dominates the free block. Gated on
      *  CPA_DOM_DIAG=1. Temporary: remove once the fix lands. */
-    private void domDiag(NewNode nnn, String edgeText, Node ptr, Node mem, CFGNode fb) {
+    private void domDiag(NewNode nnn, String edgeText, Node ptr, Node mem, CFGNode fb, PointsTo.Site site) {
         if( !"1".equals(System.getenv("CPA_DOM_DIAG")) ) return;
         CFGNode allocB = nnn==null ? null : cfgOf(nnn);
         StringBuilder sb = new StringBuilder("DOM_DIAG site#"+(nnn==null?-1:nnn._nid)+" edge="+edgeText);
@@ -989,6 +989,27 @@ public final class CpaFreeInsert {
         CFGNode defM = mem==null ? null : cfgOf(mem);
         sb.append(" memDefB=").append(defM==null?-1:defM._nid).append("(").append(defM==null?"?":defM.getClass().getSimpleName()).append(")");
         sb.append(" memDomFree=").append(defM!=null && fb!=null && dominatesOrEntry(defM, fb));
+        // Candidate replacement pointers: Phis the ptr flows into, with
+        // their blocks and points-to sets; and the use nodes of the ptr.
+        if( ptr!=null ) {
+            for( Node n : _all ) {
+                if( n instanceof PhiNode phi && !(phi instanceof MemPhiNode) && flowsInto(ptr, phi) ) {
+                    PointsTo.Points p = _code._allocation._pointsTo.getPts(phi);
+                    CFGNode pb = cfgOf(phi);
+                    sb.append(" phiFlow=#").append(phi._nid).append("@").append(pb==null?-1:pb._nid)
+                      .append(" pts=").append(p==null?"null":p._sites.stream().map(x -> "#"+x._node._nid).toList())
+                      .append(" unk=").append(p==null?"?":p._unknown);
+                }
+            }
+            for( Node n : _all ) {
+                Node op = ptrOperand(n, site);
+                if( op!=null && flowsInto(ptr, op) ) {
+                    CFGNode ub = cfgOf(n);
+                    sb.append(" use=").append(n.getClass().getSimpleName()).append("#").append(n._nid)
+                      .append("@").append(ub==null?-1:ub._nid).append(" op=#").append(op._nid);
+                }
+            }
+        }
         System.err.println(sb);
     }
 
@@ -999,7 +1020,7 @@ public final class CpaFreeInsert {
         CFGNode defM = mem==null ? null : cfgOf(mem);
         if( fb!=null && defP!=null && dominatesOrEntry(defP, fb)
             && (defM==null || dominatesOrEntry(defM, fb)) ) return true;
-        domDiag(nnn, edgeText, ptr, mem, fb);
+        domDiag(nnn, edgeText, ptr, mem, fb, rec.site);
         rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
             "free not placeable here: pointer/mem def does not dominate free block"
             + " (free#" + (fb==null ? -1 : fb._nid)
