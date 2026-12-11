@@ -666,6 +666,43 @@ public final class CpaFreeInsert {
         }
     }
 
+    /** Diagnostic: for a frontier edge, what use does ptrForEdge see in
+     *  the edge source's own block, what does it return, and which
+     *  value-Phis carrying the site sit at the source block / successor.
+     *  Gated on CPA_PTR_DIAG=1. Temporary: remove once the fix lands. */
+    private void ptrDiag(PointsTo.Site site, CFGNode c, CFGNode s, Node ret) {
+        if( !"1".equals(System.getenv("CPA_PTR_DIAG")) ) return;
+        CFGNode hc = headOf(c);
+        Node inHead = hc==null ? null : useOperandInBlock(hc, site);
+        StringBuilder sb = new StringBuilder("PTR_DIAG site#"+site._node._nid+" edge="+c._nid+"->"+(s==null?"end":s._nid));
+        sb.append(" cIsHead=").append(c.blockHead()).append(" headOfC=").append(hc==null?-1:hc._nid)
+          .append("(").append(hc==null?"?":hc.getClass().getSimpleName()).append(")");
+        sb.append(" useInHead=").append(inHead==null?-1:inHead._nid)
+          .append("(").append(inHead==null?"?":inHead.getClass().getSimpleName()).append(")");
+        sb.append(" ret=").append(ret==null?-1:ret._nid)
+          .append("(").append(ret==null?"?":ret.getClass().getSimpleName()).append(")");
+        for( CFGNode at : new CFGNode[]{ hc, s } ) {
+            if( at==null ) continue;
+            for( Node o : new ArrayList<>(at._outputs) ) {
+                if( o instanceof PhiNode phi && !(phi instanceof MemPhiNode) ) {
+                    PointsTo.Points p = _code._allocation._pointsTo.getPts(phi);
+                    if( p!=null && p._sites.contains(site) ) {
+                        sb.append(" phi@").append(at._nid).append("=#").append(phi._nid)
+                          .append(" pts=").append(p._sites.stream().map(x -> "#"+x._node._nid).toList())
+                          .append(" unk=").append(p._unknown)
+                          .append(" ins=[");
+                        for( int i=1; i<phi.nIns(); i++ ) {
+                            Node in = phi.in(i);
+                            sb.append(i).append(":").append(in==null?-1:in._nid).append(" ");
+                        }
+                        sb.append("]");
+                    }
+                }
+            }
+        }
+        System.err.println(sb);
+    }
+
     /** The pointer value for the site: the existing Proj0 of the NewNode. */
     private Node ptrFor(NewNode nnn) {
         for( Node o : nnn._outputs )
@@ -724,7 +761,7 @@ public final class CpaFreeInsert {
                     for( int i=1; i<phi.nIns(); i++ ) {
                         if( r.in(i)==c && phi.in(i)!=null ) {
                             PointsTo.Points p = _code._allocation._pointsTo.getPts(phi.in(i));
-                            if( p!=null && p._sites.contains(site) ) return phi.in(i);
+                            if( p!=null && p._sites.contains(site) ) { ptrDiag(site, c, s, phi.in(i)); return phi.in(i); }
                         }
                     }
                 }
@@ -742,11 +779,13 @@ public final class CpaFreeInsert {
             CFGNode b = work.pop();
             if( !seen.add(b) ) continue;
             Node op = useOperandInBlock(b, site);
-            if( op!=null ) return op;
+            if( op!=null ) { ptrDiag(site, c, s, op); return op; }
             for( CFGNode p : _pred.getOrDefault(b, List.of()) )
                 if( fun==null || funOf(p)==fun ) work.add(p);
         }
-        return ptrFor(nnn);
+        Node fb = ptrFor(nnn);
+        ptrDiag(site, c, s, fb);
+        return fb;
     }
 
     /** May-use of one VALUE (not one site): CFG nodes from which a use
