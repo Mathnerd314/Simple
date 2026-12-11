@@ -215,6 +215,9 @@ public abstract class Eval2 {
 
     // Make a call.
     private static CFGNode call( CallNode call ) {
+        // Compiler-inserted FreeNode: libc free has no interpreter effect;
+        // the JVM garbage-collects the object. Just step past the call.
+        if( call instanceof FreeNode ) return call.cend();
         int nargs = call.nargs()+1; // Include memory.
         for( int i = 0; i<nargs; i++ ) VALUE_CACHE.setX(i,val(call.in(i+1)));
         return enter(CODE.link(tfp(call.fptr())),call.cend());
