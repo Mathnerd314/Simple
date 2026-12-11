@@ -35,7 +35,7 @@ java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
   chapter33/cpa-programs/tictactoe.smp 0 chapter33/src/main/smp
 ```
 
-Driver usage: `CpaFreeInsert <program.smp> [arg] [sysdir] [mode: 1|2|both] [nocegar] [graph]`.
+Driver usage: `CpaFreeInsert <program.smp> [arg] [sysdir] [mode: 1|2|both] [nocegar] [graph] [c]`.
 Mode 1 is heap + inserted free; mode 2 is the stack/region refinement.
 Expected: box Eval2 42, factory 85, loopcell 41 (mode-1 totality
 passes), phiuse-oneif prints the discovered predicate
@@ -71,3 +71,54 @@ FreeNodes + their 1-hop neighbours — and says so in the file
 header and the driver output (TicTacToe mode 1: 352 of 8,576
 nodes before, 933 of 9,086 after). The flag does not change any
 decision, count, totality verdict, or Eval2 result.
+
+## Before/after C-style listing (`c` flag)
+
+Add `c` anywhere after the program name to also write pseudo-C
+listings next to the program file: `<program>-before.c` /
+`<program>-after.c` (`-mode1-`/`-mode2-` infix when both modes
+run, mirroring `graph`). The listing is printed to stdout too,
+unless it is PARTIAL (below). One C function per FunNode, blocks
+labelled `L<nid>` (the block head's node id, cross-referencing
+the DOT graph and the driver's frontier edges), honest
+`if (cond) goto Lx; else goto Ly;` terminators, Phi joins as
+comments, memory phis/joins and `(!=0)` refinement casts omitted
+(type facts, not computations), and inserted frees unmissable:
+
+```c
+    free(b);  // <== INSERTED free new#336
+```
+
+Block and statement order is the scheduler's ground truth, not
+an approximation: the before listing drives a fresh CodeGen to
+LocalSched (GlobalCodeMotion reverse-post-order blocks,
+ListScheduler within-block order), and the after listing
+schedules the transformed graph only after totality and Eval2,
+so scheduling cannot perturb any decision, count, or Eval2
+result. If scheduling a graph throws, the listing header says
+so plainly and falls back to unscheduled order (after-listing
+fallback re-runs insertion on a fresh graph). Statement kinds
+not dressed into C print as Cliff's IRPrinter line, verbatim,
+in a comment.
+
+```sh
+java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
+  chapter33/cpa-programs/phiuse.smp 1 c
+```
+
+Small programs are complete (phiuse mode 1 after: 67 lines, 3
+frees). Above 800 nodes the listing is PARTIAL — only functions
+containing a NewNode site or inserted free, labelled with
+counts, and not printed to stdout (TicTacToe mode 1 after:
+2,497 lines, 51 of 184 functions, 102 frees). The flag does not
+change any decision, count, totality verdict, or Eval2 result.
+
+**Known finding the scheduled listing exposes:** a FreeNode has
+no memory dependence to a later load of the freed object, so
+the scheduler can sink that load past the free (phiuse L252:
+`free(b)` schedules before `t266 = b->n`), and in factory the
+free of the first `make_noInline` result schedules before
+`read_noInline(first)` reads it through the field. Eval2 frees
+are no-ops so results stay correct; native code would be
+use-after-free. The graph-level totality checker does not model
+scheduling motion.

@@ -171,6 +171,16 @@ public final class CpaFreeInsert {
          *  insertion and after insertAll, for DOT rendering. On a
          *  CEGAR run these are the FINAL iteration's captures. */
         public CpaGraphDot.Capture graphBefore, graphAfter;
+        /** C-listing output (driver `c` flag only; null otherwise):
+         *  rendered pseudo-C from before analysis/insertion and
+         *  after insertAll. On a CEGAR run these are the FINAL
+         *  iteration's captures. */
+        public CpaCListing.Capture cBefore, cAfter;
+        /** Refinements active on the final iteration (CEGAR acc;
+         *  empty for nocegar). Lets the C-listing fallback re-run
+         *  insertion on a fresh CodeGen if scheduling the
+         *  transformed graph fails. */
+        public Refinements refs = new Refinements();
         RunResult(int mode, List<CpaFree.Decision> ds, List<SiteRecord> ss, TotalityResult t) {
             this.mode=mode; decisions=ds; sites=ss; totality=t;
         }
@@ -3415,6 +3425,7 @@ public final class CpaFreeInsert {
         RunResult last = null;
         for( int iter=0; iter<MAX_CEGAR_ITERS; iter++ ) {
             RunResult r = runOnePass(src, arg, sysdir, mode, acc, iter, graph);
+            r.refs = acc;
             last = r;
             if( r.totality.ok ) {
                 System.out.println("CEGAR mode " + mode + ": totality ok after " + (iter+1)
@@ -3467,17 +3478,18 @@ public final class CpaFreeInsert {
 
     public static void main(String[] args) throws Exception {
         if( args.length < 1 ) {
-            System.err.println("usage: CpaFreeInsert <program.smp> [arg] [sysdir] [mode: 1|2|both] [nocegar] [graph]");
+            System.err.println("usage: CpaFreeInsert <program.smp> [arg] [sysdir] [mode: 1|2|both] [nocegar] [graph] [c]");
             System.exit(2);
         }
-        // Flags `graph` and `nocegar` may appear anywhere after the
+        // Flags `graph`, `c` and `nocegar` may appear anywhere after the
         // program name (so `box.smp graph` and `box.smp 42 graph`
         // both work); the remaining arguments keep their old
         // positional meaning, so existing invocations are unchanged.
         List<String> pos = new ArrayList<>();
-        boolean graph = false, cegar = true;
+        boolean graph = false, clisting = false, cegar = true;
         for( int i=1; i<args.length; i++ ) {
             if( args[i].equals("graph") ) graph = true;
+            else if( args[i].equals("c") ) clisting = true;
             else if( args[i].equals("nocegar") ) cegar = false;
             else pos.add(args[i]);
         }
@@ -3488,8 +3500,8 @@ public final class CpaFreeInsert {
         if( pos.size() > 2 ) mode = pos.get(2).equals("both") ? 0 : Integer.parseInt(pos.get(2));
 
         RunResult r1 = null, r2 = null;
-        if( mode==0 || mode==MODE_HEAP_FREE ) r1 = runOne(src, arg, sysdir, MODE_HEAP_FREE, cegar, graph);
-        if( mode==0 || mode==MODE_STACK_REGION ) r2 = runOne(src, arg, sysdir, MODE_STACK_REGION, cegar, graph);
+        if( mode==0 || mode==MODE_HEAP_FREE ) r1 = runOne(src, arg, sysdir, MODE_HEAP_FREE, cegar, graph, clisting);
+        if( mode==0 || mode==MODE_STACK_REGION ) r2 = runOne(src, arg, sysdir, MODE_STACK_REGION, cegar, graph, clisting);
         if( graph ) {
             // Single mode: <program>-before.dot / -after.dot next to
             // the program file. Both modes: -mode1- / -mode2- infix
@@ -3497,6 +3509,16 @@ public final class CpaFreeInsert {
             boolean both = r1!=null && r2!=null;
             if( r1!=null ) writeGraphFiles(args[0], r1, both);
             if( r2!=null ) writeGraphFiles(args[0], r2, both);
+        }
+        if( clisting ) {
+            // Same naming as graph: <program>-before.c / -after.c
+            // next to the program file, -mode1-/-mode2- infix when
+            // both modes run. Printed to stdout too, unless the
+            // listing is PARTIAL (TicTacToe-scale), where only the
+            // path and counts print.
+            boolean both = r1!=null && r2!=null;
+            if( r1!=null ) writeCFiles(args[0], r1, both);
+            if( r2!=null ) writeCFiles(args[0], r2, both);
         }
 
         if( r1!=null && r2!=null ) {
@@ -3552,11 +3574,50 @@ public final class CpaFreeInsert {
         }
     }
 
-    private static RunResult runOne(String src, long arg, String sysdir, int mode) throws Exception {
-        return runOne(src, arg, sysdir, mode, true, false);
+    /** Driver `c` flag: write before/after pseudo-C listings next
+     *  to the program file (graph flag's naming), print counts, and
+     *  print the listing itself unless it is PARTIAL. */
+    private static void writeCFiles(String prog, RunResult r, boolean bothModes) throws Exception {
+        if( r.cBefore==null || r.cAfter==null ) return;
+        Path p = Path.of(prog);
+        String name = p.getFileName().toString();
+        if( name.endsWith(".smp") ) name = name.substring(0, name.length()-4);
+        String infix = bothModes ? "-mode" + r.mode : "";
+        Path dir = p.getParent()!=null ? p.getParent() : Path.of(".");
+        for( String when : new String[]{"before", "after"} ) {
+            CpaCListing.Capture c = when.equals("before") ? r.cBefore : r.cAfter;
+            Path out = dir.resolve(name + infix + "-" + when + ".c");
+            Files.writeString(out, c.text);
+            System.out.println("c listing mode " + r.mode + " " + when + ": " + out
+                + " (" + c.lines + " lines, " + c.functionsShown + " of "
+                + c.functionsTotal + " functions, " + c.newCount
+                + " NewNode site(s), " + c.freeCount + " FreeNode(s)"
+                + (c.partial ? ", PARTIAL -- alloc/free functions only" : "") + ")");
+            if( !c.partial ) {
+                System.out.println("----- " + out + " -----");
+                System.out.print(c.text);
+                System.out.println("----- end " + out + " -----");
+            }
+        }
     }
 
-    private static RunResult runOne(String src, long arg, String sysdir, int mode, boolean cegar, boolean graph) throws Exception {
+    private static RunResult runOne(String src, long arg, String sysdir, int mode) throws Exception {
+        return runOne(src, arg, sysdir, mode, true, false, false);
+    }
+
+    private static RunResult runOne(String src, long arg, String sysdir, int mode, boolean cegar, boolean graph, boolean clisting) throws Exception {
+        // C listing, before: a FRESH CodeGen driven to LocalSched
+        // (GlobalCodeMotion RPO + ListScheduler within-block order
+        // is the ground-truth statement order). Scheduling mutates
+        // the graph (data-node ctrl slots, cloned constants,
+        // unlinking), so it must not run on the graph the analysis
+        // is about to read; node ids are stable across fresh parses
+        // (the CEGAR loop already relies on that), so labels still
+        // cross-reference. On scheduling failure, fall back to a
+        // fresh Allocation-phase graph and unscheduled order, and
+        // say so in the listing header.
+        CpaCListing.Capture cBefore = clisting
+            ? captureBeforeListing(src, sysdir, mode) : null;
         // CEGAR loop (default): iterate analysis+insertion+totality on
         // fresh graphs, refining on the failures. The final iteration's
         // graph (kept in r.code) is the one driven to TypeCheck/Eval2
@@ -3638,6 +3699,59 @@ public final class CpaFreeInsert {
             System.out.println("Eval2 failed: " + e);
             e.printStackTrace(System.out);
         }
+        // C listing, after: schedule the transformed graph only now,
+        // after totality and Eval2, so scheduling cannot perturb
+        // any decision, count, or the Eval2 result. If scheduling
+        // the transformed graph throws (GCM has crashed on such
+        // graphs before), report it in the listing header and fall
+        // back to a fresh CodeGen with insertion re-run under the
+        // final refinements, rendered unscheduled.
+        if( clisting ) {
+            r.cBefore = cBefore;
+            r.cAfter = captureAfterListing(src, sysdir, mode, r, code);
+        }
         return r;
+    }
+
+    private static CodeGen freshCodeGen(String src, String sysdir) {
+        return sysdir!=null
+            ? new CodeGen(sysdir, "/tmp/cpa-out", null, "Main", src, 123, true, TypeInteger.BOT)
+            : new CodeGen(src);
+    }
+
+    private static CpaCListing.Capture captureBeforeListing(String src, String sysdir, int mode) {
+        String title = "before free insertion (mode " + mode + ")";
+        try {
+            CodeGen fresh = freshCodeGen(src, sysdir);
+            fresh.driver(CodeGen.Phase.LocalSched);
+            return CpaCListing.captureScheduled(fresh, title);
+        } catch( Throwable t ) {
+            CodeGen fresh = freshCodeGen(src, sysdir);
+            fresh.driver(CodeGen.Phase.Allocation);
+            return CpaCListing.capture(fresh, title,
+                "scheduling failed (" + t + "); FALLBACK unscheduled order");
+        }
+    }
+
+    private static CpaCListing.Capture captureAfterListing(String src, String sysdir,
+                                                           int mode, RunResult r, CodeGen code) {
+        String title = "after free insertion (mode " + mode + ")";
+        try {
+            code.driver(CodeGen.Phase.LocalSched);
+            return CpaCListing.captureScheduled(code, title);
+        } catch( Throwable t ) {
+            try {
+                CodeGen fresh = freshCodeGen(src, sysdir);
+                fresh.driver(CodeGen.Phase.Allocation);
+                run(fresh, mode, r.refs, false);
+                return CpaCListing.capture(fresh, title,
+                    "scheduling transformed graph failed (" + t
+                    + "); FALLBACK unscheduled order, insertion re-run on fresh graph");
+            } catch( Throwable t2 ) {
+                return CpaCListing.capture(code, title,
+                    "scheduling failed (" + t + ") and fallback re-run failed (" + t2
+                    + "); FALLBACK unscheduled order on transformed graph");
+            }
+        }
     }
 }
