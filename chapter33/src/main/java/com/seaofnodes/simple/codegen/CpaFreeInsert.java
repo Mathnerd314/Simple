@@ -83,6 +83,11 @@ public final class CpaFreeInsert {
          *  it from the per-object FREE-BEFORE-USE / DOUBLE-FREE rules,
          *  which are stated per abstract site, not per instance. */
         public boolean oldInstance;
+        /** Statement-level fallback: the last-use statement this free
+         *  sits after (at the end of that statement's block). Null for
+         *  edge frees. The totality checker's rule (2b) audits it
+         *  against the pre-insertion CpaStmt order. */
+        public Node afterStmt;
         InsertedFree(CpaFree.Decision d, FreeNode f, Node p, String e, String s, String detail, CFGNode after) {
             decision=d; free=f; ptr=p; edge=e; status=s; this.detail=detail; afterBlock=after;
         }
@@ -784,6 +789,14 @@ public final class CpaFreeInsert {
             // edges (the CEGAR loop used to be the only route here).
             for( Edge e : crossEdges )
                 insertSharedOnEdge(rec, site, nnn, d, e, ptrForEdge(site, nnn, e.from(), e.to()));
+            anyInserted = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED"));
+        }
+        if( !anyInserted ) {
+            // Statement-level fallback: no edge (in-function or
+            // caller) placed a free. Free after the last use statement
+            // in the site's function, where the pointer operand and
+            // the mem value are available by construction.
+            insertAfterLastUse(rec, site, nnn, d, siteFun);
             anyInserted = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED"));
         }
         rec.status = anyInserted ? "INSERTED" : "SKIPPED";
@@ -2013,6 +2026,163 @@ public final class CpaFreeInsert {
             "unused value; mem=#"+M._nid+" rewired "+nrew+" uses", headOf(succ)));
     }
 
+    /** The pointer value a use statement uses: the statement itself
+     *  when IT is the pointer value carrying the site (e.g. the
+     *  allocation's Proj0, a call-result Proj, a Phi), else its
+     *  pointer operand. Using the raw input for a Proj/Phi use would
+     *  free the wrong node (the New, or one Phi arm). */
+    private Node ptrForUseStmt(Node u, PointsTo.Site site) {
+        if( u._type instanceof TypeMemPtr ) {
+            PointsTo.Points p = _code._allocation._pointsTo.getPts(u);
+            if( p!=null && p._sites.contains(site) ) return u;
+        }
+        return ptrOperand(u, site);
+    }
+
+    /** Statement-level fallback: the edge attempts placed no free for
+     *  this site. For each block of the site's function holding uses,
+     *  free at the end of the block after the last use statement --
+     *  with that statement's mem value (memAfter) and its pointer
+     *  operand, both available at the use's block by construction
+     *  (the edge path failed exactly because its Phi-input pointer /
+     *  edge mem were not available at the successor block). Gated by
+     *  CpaStmt.useReachableAfterStmt: no use of the site after the
+     *  last use, in the block or reachable from its successors.
+     *
+     *  The free's ctrl is the block head (insertAtBlockEnd placement),
+     *  so it executes after every statement in the block; the
+     *  statement-level precision is in WHICH block (a use block whose
+     *  last use is dead after it) and in the mem (memAfter(last use)),
+     *  not in a mid-block ctrl position (this IR has no mid-block
+     *  control edge). GCM orders the free after the last use via the
+     *  mem chain -- and, when the last use is a Load whose mem is
+     *  merely passed through, via find_anti_dep: the free is a call,
+     *  so the load has an anti-dependency on it. No in-block mem
+     *  rewire is done: a later Store consuming the same mem is a
+     *  different object and may run either side of the free; rewiring
+     *  it to memOut would order it after the free, which is harmless
+     *  for a Store but would be a use-after-free for a use of an
+     *  aliasing value in the shared-free case. rewireMem handles the
+     *  downstream mem, as for edge frees. */
+    private void insertAfterLastUse(SiteRecord rec, PointsTo.Site site, NewNode nnn,
+                                    CpaFree.Decision d, FunNode siteFun) {
+        CpaStmt st = _cpa.stmt();
+        if( st==null || siteFun==null ) return;
+        List<CFGNode> blocks = new ArrayList<>(st.useBlocks(site));
+        blocks.sort(Comparator.comparingInt(b -> b._nid));
+        int dbgBlocks=0, dbgGate=0, dbgPtrMem=0, dbgTried=0;
+        for( CFGNode head : blocks ) {
+            if( funOf(head)!=siteFun ) continue;
+            dbgBlocks++;
+            Node u = st.lastUseStmt(site, head);
+            if( u==null ) continue;
+            if( st.useReachableAfterStmt(site, head, u) ) { dbgGate++; continue; }
+            Node ptr = ptrForUseStmt(u, site);
+            Node mem = st.memAfter(u);
+            if( ptr==null || mem==null ) { dbgPtrMem++; continue; }
+            dbgTried++;
+            insertSharedAfterStmt(rec, site, nnn, d, head, u, ptr, mem);
+        }
+        if( System.getenv("CPA_DEBUG")!=null )
+            System.err.println("CPA_DEBUG stmt-fallback site#"+nnn._nid+" useBlocksInFun="+dbgBlocks
+                +" gateBlocked="+dbgGate+" nullPtrMem="+dbgPtrMem+" tried="+dbgTried);
+    }
+
+    /** Shared-free dedup for statement frees, mirroring
+     *  insertSharedAtBlockEnd: one FreeNode per (pointer value,
+     *  block). Sharing is safe when the gate passed for this site:
+     *  the free sits at the block's end, after every in-block
+     *  statement (including this site's last use, whenever it is),
+     *  and no use of this site is reachable after the block. */
+    private void insertSharedAfterStmt(SiteRecord rec, PointsTo.Site site, NewNode nnn,
+                                       CpaFree.Decision d, CFGNode head, Node u, Node ptr, Node mem) {
+        String key = "stmt@" + head._nid;
+        Map<String,InsertedFree> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
+        InsertedFree shared = byEdge.get(key);
+        if( shared!=null ) {
+            InsertedFree f = new InsertedFree(d, shared.free, ptr, shared.edge, "INSERTED",
+                "shared statement free at block end (first inserted for this value)", shared.afterBlock);
+            f.afterStmt = shared.afterStmt;
+            rec.frees.add(f);
+            return;
+        }
+        int before = rec.frees.size();
+        insertAfterStmt(rec, site, nnn, d, head, u, ptr, mem);
+        if( rec.frees.size()>before ) {
+            InsertedFree added = rec.frees.get(rec.frees.size()-1);
+            if( added.status.equals("INSERTED") ) byEdge.put(key, added);
+        }
+    }
+
+    /** Free at the end of block `head`, after last-use statement `u`:
+     *  the statement-level fallback (see insertAfterLastUse). The
+     *  splice mirrors insertAtBlockEnd (successors resolved before
+     *  the free is created; chaining past an earlier free at the same
+     *  point; placeable check; rewireMem downstream), but the mem is
+     *  memAfter(u) and the pointer is u's pointer operand. */
+    private void insertAfterStmt(SiteRecord rec, PointsTo.Site site, NewNode nnn,
+                                 CpaFree.Decision d, CFGNode head, Node u, Node ptr, Node mem) {
+        String label = "stmt@" + head._nid;
+        if( head==null ) {
+            rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+                "no block for value", null));
+            return;
+        }
+        Node freeCtrl = ctrlFor(head);
+        CFGNode S0 = head.uctrl();
+        FreeNode chain = null;
+        if( S0==null ) {
+            // An earlier free may sit between the block and its
+            // successor (its ctrlOut feeds the successor, so uctrl()
+            // is null).
+            chain = firstFreeAfter(freeCtrl);
+            if( chain!=null ) S0 = succPastFrees(freeCtrl);
+        }
+        if( S0==null ) {
+            rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+                "block has no control successor", null));
+            return;
+        }
+        // Chained: the new free consumes the mem the old free consumed
+        // at this point.
+        if( chain!=null ) mem = chain.in(1);
+        CFGNode succ = S0;
+        Node succCtrl = head;
+        if( succ == freeCtrl ) {
+            succ = S0.uctrl();
+            succCtrl = S0;
+            if( succ==null ) {
+                rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+                    "successor block has no control successor", null));
+                return;
+            }
+        }
+        if( !placeable(rec, d, label, ptr, mem, freeCtrl) ) return;
+        FreeNode free = new FreeNode(nnn, freeCtrl, mem, ptr).init();
+        CallEndNode cend = new CallEndNode(free, TypeRPC.constant(_code.rpc("free"))).init();
+        CProjNode ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
+        ProjNode memOut = new ProjNode(cend, 1, ScopeNode.MEM0).init();
+        boolean rewired = false;
+        if( chain!=null ) { chainBefore(chain, ctrlOut, memOut, mem); rewired = true; }
+        else if( succ instanceof RegionNode r0 ) {
+            for( int i=0; i<r0.nIns(); i++ )
+                if( r0.in(i)==succCtrl ) { r0.setDef(i, ctrlOut); rewired = true; }
+        } else if( succ.nIns()>0 && succ.in(0)==succCtrl ) {
+            succ.setDef(0, ctrlOut); rewired = true;
+        }
+        if( !rewired ) {
+            rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+                "successor ctrl input is not the block", null));
+            return;
+        }
+        int nrew = rewireMem(mem, memOut, headOf(succ), free, null);
+        InsertedFree f = new InsertedFree(d, free, ptr, label, "INSERTED",
+            "free after last use "+u.getClass().getSimpleName()+"#"+u._nid
+            + "; mem=#"+mem._nid+" rewired "+nrew+" uses", headOf(succ));
+        f.afterStmt = u;
+        rec.frees.add(f);
+    }
+
     // ---- totality checker --------------------------------------------
 
     private TotalityResult checkTotality() {
@@ -2023,6 +2193,12 @@ public final class CpaFreeInsert {
         buildCFG();
         TotalityResult t = new TotalityResult();
         Map<CFGNode,Set<PointsTo.Site>> may = _cpa.mayUse();
+        // Guarded may-use (CpaFree's CpaStmt fixpoint, pre-insertion):
+        // rule (2) reads it where available, since frees are now
+        // placed via the guarded frontier. Falls back per-block to
+        // plain may-use when a block is absent (it never is for
+        // original blocks; the fallback is belt-and-braces).
+        Map<CFGNode,Set<PointsTo.Site>> gmay = _cpa.guardedMayUse();
         for( SiteRecord rec : _sites ) {
             String label = "new#"+rec.decision.site._nid;
             NewNode nnn = (NewNode)rec.decision.site;
@@ -2082,22 +2258,56 @@ public final class CpaFreeInsert {
             }
             // (2) No free before the last may-use: every inserted free
             // must sit on a frontier edge (may-use false at the successor).
-            // CEGAR OLD-instance frees are exempt: they free the
-            // PREVIOUS instance (the loop-carried Phi), whose own
-            // may-use ended when it was superseded; the site-level may
-            // map cannot see per-instance death, so the rule is stated
-            // per abstract site and would false-positive on them.
+            // Reads GUARDED may-use where available (see above): a use
+            // reachable only under a contradictory guard does not block
+            // a free the guarded frontier authorized. CEGAR OLD-instance
+            // frees are exempt: they free the PREVIOUS instance (the
+            // loop-carried Phi), whose own may-use ended when it was
+            // superseded; the site-level may map cannot see per-instance
+            // death, so the rule is stated per abstract site and would
+            // false-positive on them.
             boolean badUse = false;
             for( InsertedFree f : rec.frees ) {
                 if( !f.status.equals("INSERTED") || f.oldInstance ) continue;
-                if( f.afterBlock!=null && may!=null && rec.site!=null
-                    && may.getOrDefault(f.afterBlock, Set.of()).contains(rec.site) ) {
-                    t.fail(label, "FREE-BEFORE-USE: may-use still true after free at edge "+f.edge);
-                    badUse = true;
-                    break;
+                if( f.afterBlock!=null && rec.site!=null ) {
+                    Set<PointsTo.Site> mayAt = (gmay!=null && gmay.containsKey(f.afterBlock))
+                        ? gmay.get(f.afterBlock)
+                        : may.getOrDefault(f.afterBlock, Set.of());
+                    if( mayAt.contains(rec.site) ) {
+                        t.fail(label, "FREE-BEFORE-USE: may-use still true after free at edge "+f.edge);
+                        badUse = true;
+                        break;
+                    }
                 }
             }
             if( badUse ) continue;
+            // (2b) Statement-free audit: for a free placed after a
+            // last-use statement, re-run the insertion gate from the
+            // pre-insertion CpaStmt order: the site's last use in the
+            // free's block must have no use after it (in the block or
+            // reachable from its successors). The free sits at the
+            // block's end, after every in-block statement, so in-block
+            // uses are before it by construction; this audits the gate
+            // itself -- including the shared-free case, where the
+            // recorded afterStmt is the owner's last use, not this
+            // site's, hence the recomputation per site.
+            if( _cpa.stmt()!=null ) {
+                boolean badStmt = false;
+                for( InsertedFree f : rec.frees ) {
+                    if( !f.status.equals("INSERTED") || f.afterStmt==null ) continue;
+                    CFGNode hb = cfgOf(f.afterStmt);
+                    if( hb==null ) continue;
+                    Node last = _cpa.stmt().lastUseStmt(rec.site, hb);
+                    if( last!=null && _cpa.stmt().useReachableAfterStmt(rec.site, hb, last) ) {
+                        t.fail(label, "FREE-BEFORE-USE (stmt): use of this site reachable after last use "
+                            + last.getClass().getSimpleName()+"#"+last._nid+" in block #"+hb._nid
+                            + " (free after "+f.afterStmt.getClass().getSimpleName()+"#"+f.afterStmt._nid+")");
+                        badStmt = true;
+                        break;
+                    }
+                }
+                if( badStmt ) continue;
+            }
             // (3) No double free on any path: from a free's after-block,
             // another free of the same site is reachable only after a
             // fresh allocation of the site. CEGAR OLD-instance frees
