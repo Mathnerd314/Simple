@@ -6,18 +6,15 @@ Most are verbatim from Chapter33Test; `phiuse.smp` and
 
 ## Build (from the repo root)
 
-`make` alone fails: the analysis classes (main) import `Eval2` (test).
-Compile them together, with `-sourcepath`:
+`make` alone fails: the analysis classes (main) import `Eval2` (test),
+so they are compiled together with `-sourcepath`. Use the script --
+it fetches the junit/hamcrest jars on a fresh clone (with the NixOS
+`SHELL` override Cliff's makefiles need), wipes `/tmp/son-try2`, and
+rebuilds. Re-run it after every pull: stale classes in `/tmp/son-try2`
+silently run old code.
 
 ```sh
-cd chapter33 && make libs && cd ..   # on NixOS: make SHELL=$(command -v bash) libs
-find isa/src/main/java graph/src/main/java print/src/main/java \
-     chapter33/src/main/java \
-     chapter33/src/test/java/com/seaofnodes/simple/Eval2.java \
-     -name "*.java" > /tmp/son-sources.txt
-javac -d /tmp/son-try2 -cp chapter33/lib/junit-4.12.jar:chapter33/lib/hamcrest-core-1.3.jar \
-  -sourcepath isa/src/main/java:isa/src/test-support/java:graph/src/main/java:print/src/main/java:chapter33/src/main/java:chapter33/src/test/java \
-  @/tmp/son-sources.txt
+chapter33/cpa-programs/build.sh
 ```
 
 ## Run

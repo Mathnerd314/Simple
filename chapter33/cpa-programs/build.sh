@@ -6,6 +6,12 @@
 set -e
 cd "$(dirname "$0")/../.."
 
+# Fetch junit/hamcrest on a fresh clone. Cliff's makefiles hardcode
+# SHELL := /bin/bash, which does not exist on NixOS, so override it.
+if [ ! -f chapter33/lib/junit-4.12.jar ] || [ ! -f chapter33/lib/hamcrest-core-1.3.jar ]; then
+  (cd chapter33 && make SHELL="$(command -v bash)" libs)
+fi
+
 find isa/src/main/java graph/src/main/java print/src/main/java \
      chapter33/src/main/java \
      chapter33/src/test/java/com/seaofnodes/simple/Eval2.java \
