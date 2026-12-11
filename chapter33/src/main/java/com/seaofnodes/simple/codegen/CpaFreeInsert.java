@@ -144,6 +144,10 @@ public final class CpaFreeInsert {
          *  walk unblocked at the mem-lookup level; placeable() may
          *  still refuse some). */
         public int memWalkUnblocked;
+        /** Edge-CEGAR phiJoin: per-run plan accounting (keys seen,
+         *  applied, rejected by reason); null when no phiJoin key
+         *  was active this run. */
+        public String phiJoinSummary;
         /** The CodeGen this result was computed on (the transformed
          *  graph), so the driver can TypeCheck/Eval2 the refined graph. */
         public CodeGen code;
@@ -226,9 +230,13 @@ public final class CpaFreeInsert {
         public final Set<String> memEdges = new HashSet<>();
         /** Site nids allowed the OLD-instance per-iteration free. */
         public final Set<Integer> oldFree = new HashSet<>();
+        /** Edge-CEGAR phiJoin: "siteNid:edgeText" arm edges refined to
+         *  a free of the join Phi at the join's exit frontier edge
+         *  (see applyPhiJoin). */
+        public final Set<String> phiJoin = new HashSet<>();
         public boolean isEmpty() {
             return crossFun.isEmpty() && valueCrossFun.isEmpty()
-                && memEdges.isEmpty() && oldFree.isEmpty();
+                && memEdges.isEmpty() && oldFree.isEmpty() && phiJoin.isEmpty();
         }
         /** Add all of `o`; true iff anything new was added. */
         public boolean addAll(Refinements o) {
@@ -237,11 +245,12 @@ public final class CpaFreeInsert {
             fresh |= valueCrossFun.addAll(o.valueCrossFun);
             fresh |= memEdges.addAll(o.memEdges);
             fresh |= oldFree.addAll(o.oldFree);
+            fresh |= phiJoin.addAll(o.phiJoin);
             return fresh;
         }
         @Override public String toString() {
             return "crossFun=" + crossFun + " valueCrossFun=" + valueCrossFun
-                + " memEdges=" + memEdges + " oldFree=" + oldFree;
+                + " memEdges=" + memEdges + " oldFree=" + oldFree + " phiJoin=" + phiJoin;
         }
     }
 
@@ -353,6 +362,7 @@ public final class CpaFreeInsert {
         RunResult r = new RunResult(mode, e._cpa.decisions(), e._sites, t);
         r.ambiguity = ambiguity;
         r.memWalkUnblocked = e._memWalkUnblocked;
+        r.phiJoinSummary = e.phiJoinSummary();
         r.freeCount = e.countFrees();
         for( SiteRecord s : e._sites ) {
             switch( s.status ) {
@@ -755,6 +765,111 @@ public final class CpaFreeInsert {
             CpaEdgeAmbiguity.purityOf(pp, site));
     }
 
+    // ---- edge-CEGAR phiJoin refinement ------------------------------
+    //
+    // A PHI_DISAGREE arm edge (the pointer's def block is a join
+    // Region that does not dominate the free block) is refined by
+    // splitting the edge AT THE JOIN in the pass's own CFG view: the
+    // arm edge is refined away and the JOIN PHI itself is freed at
+    // the join's exit frontier edge -- the first edge out of the join
+    // Region where may-use is false and the Phi dominates the free
+    // block. The Phi is used directly as the free's ptr (ptrForEdge
+    // is bypassed: the arm pointer is a Phi INPUT, not the joined
+    // value). The totality checker works on freeBlocks, so a free in
+    // the join-exit block covers paths through the join; rule (2)
+    // reads guarded may-use at afterBlock, which is may-false by the
+    // exit-edge choice.
+    //
+    // Guards (all required; a rejected plan leaves the arm edge to
+    // the normal attempt, which records the usual PHI_DISAGREE note):
+    //  (1) the join Phi is PURE for this site (points-to exactly
+    //      {site}, no unknown) -- a multi-site Phi denotes several
+    //      objects and freeing it is unsafe;
+    //  (2) the join Region is NOT a LoopNode -- a free at a loop-head
+    //      exit would execute per iteration (OLD-instance semantics,
+    //      not MR);
+    //  (3) ALL successors of the join Region are may-false for the
+    //      site -- else the free at the end of the join block would
+    //      execute on live paths (the checker rule (2) only reads
+    //      the attempted edge's afterBlock, so this guard is the
+    //      real protection);
+    //  (4) the exit edge has a single covering placement: a Region
+    //      successor (the free lands at the end of the join block,
+    //      covering every path through the join) or a single
+    //      successor overall; a multi-successor join with no Region
+    //      successor cannot be covered by one exit free;
+    //  (5) the exit-edge insertion itself must succeed (placeable()
+    //      + a mem value at the edge), checked by inspecting the
+    //      records it adds.
+    // Exit edges claimed by an applied plan are skipped by the normal
+    // edge loops (below): the normal attempt there would free the arm
+    // pointer -- a different node denoting the same object -- which
+    // is a double free of the object the join free already covers.
+
+    private int _phiJoinApplied;
+    private final Map<String,Integer> _phiJoinRejected = new TreeMap<>();
+
+    private void phiJoinReject(String why) { _phiJoinRejected.merge(why, 1, Integer::sum); }
+
+    /** One-line per-run phiJoin accounting; null when no phiJoin key
+     *  was active and nothing was applied or rejected. */
+    private String phiJoinSummary() {
+        if( _refs.phiJoin.isEmpty() && _phiJoinApplied==0 && _phiJoinRejected.isEmpty() ) return null;
+        return "phiJoin: keys=" + _refs.phiJoin.size() + " applied=" + _phiJoinApplied
+            + " rejected=" + _phiJoinRejected;
+    }
+
+    /** May-use of a site at a block, guarded where available, plain
+     *  otherwise (mirrors checkTotality rule (2)); absent = false. */
+    private boolean mayUseAt(PointsTo.Site site, CFGNode b) {
+        Map<CFGNode,Set<PointsTo.Site>> gmay = _cpa.guardedMayUse();
+        Set<PointsTo.Site> at = gmay!=null ? gmay.get(b) : null;
+        if( at==null ) {
+            Map<CFGNode,Set<PointsTo.Site>> may = _cpa.mayUse();
+            at = may==null ? null : may.get(b);
+        }
+        return at!=null && at.contains(site);
+    }
+
+    /** Apply one phiJoin plan for arm edge `arm` (keyed in
+     *  _refs.phiJoin). Returns true iff the join free was inserted:
+     *  the arm edge is then refined away (caller removes it from
+     *  the normal loop) and the exit edge is claimed. */
+    private boolean applyPhiJoin(SiteRecord rec, PointsTo.Site site, NewNode nnn,
+                                 CpaFree.Decision d, Edge arm, Node armPtr, Set<String> claimedExit) {
+        CpaEdgeAmbiguity.PhiInfo pi = joinPhiFor(armPtr, site);
+        if( pi==null || pi.phi()==null || pi.join()==null ) { phiJoinReject("no-join-phi"); return false; }
+        if( pi.purity()!=CpaEdgeAmbiguity.PhiPurity.PURE ) { phiJoinReject("not-pure:"+pi.purity()); return false; }
+        CFGNode join = pi.join();
+        if( join instanceof LoopNode ) { phiJoinReject("loop-join"); return false; }
+        List<CFGNode> succs = _succ.getOrDefault(join, List.of());
+        if( succs.isEmpty() ) { phiJoinReject("no-exit-edge"); return false; }
+        for( CFGNode s : succs )
+            if( mayUseAt(site, s) ) { phiJoinReject("successor-live"); return false; }
+        // The exit edge: a Region successor puts the free at the end
+        // of the join block (covering every path through the join);
+        // otherwise the join must have a single successor, whose
+        // start-of-block free covers the only exit path.
+        CFGNode exitTo = null;
+        for( CFGNode s : succs )
+            if( s instanceof RegionNode ) { exitTo = s; break; }
+        if( exitTo==null ) {
+            if( succs.size()==1 ) exitTo = succs.get(0);
+            else { phiJoinReject("multi-successor-join"); return false; }
+        }
+        Edge exit = new Edge(join, exitTo, join._nid + "->" + exitTo._nid);
+        int before = rec.frees.size();
+        insertSharedOnEdge(rec, site, nnn, d, exit, pi.phi());
+        boolean ok = rec.frees.subList(before, rec.frees.size()).stream()
+            .anyMatch(f -> f.status.equals("INSERTED") && f.edge.equals(exit.text()));
+        if( !ok ) { phiJoinReject("exit-unplaceable"); return false; }
+        _phiJoinApplied++;
+        claimedExit.add(exit.text());
+        rec.frees.add(new InsertedFree(d, null, null, arm.text(), "SKIPPED",
+            "phiJoin-refined: join Phi#" + pi.phi()._nid + " freed at exit edge " + exit.text(), null));
+        return true;
+    }
+
     private CpaEdgeAmbiguity.AmbiguityReport detectAmbiguity() {
         List<CpaEdgeAmbiguity.AmbiguousEdge> amb = new ArrayList<>();
         Map<CpaEdgeAmbiguity.Cause,Integer> byCause = new EnumMap<>(CpaEdgeAmbiguity.Cause.class);
@@ -1000,15 +1115,48 @@ public final class CpaFreeInsert {
             rec.status = "INSERTED";
             return;
         }
-        for( Edge e : edges ) insertSharedOnEdge(rec, site, nnn, d, e, ptrForEdge(site, nnn, e.from(), e.to()));
+        // Edge-CEGAR phiJoin plans (see applyPhiJoin): for each arm
+        // edge keyed in _refs.phiJoin, replace the arm-edge placement
+        // with a free of the join Phi at the join's exit edge. The
+        // pre-process runs over in-function and caller edges alike; a
+        // refined-away arm edge is removed from its list, and an exit
+        // edge claimed by an applied plan is skipped by the normal
+        // loops below (its free already exists -- the normal attempt
+        // there would free the arm pointer, a different node denoting
+        // the same object, i.e. a double free).
+        Set<String> claimedExit = new HashSet<>();
+        if( !_refs.phiJoin.isEmpty() ) {
+            for( List<Edge> list : List.of(edges, crossEdges) ) {
+                for( Edge e : new ArrayList<>(list) ) {
+                    if( !_refs.phiJoin.contains(nnn._nid + ":" + e.text()) ) continue;
+                    if( applyPhiJoin(rec, site, nnn, d, e,
+                            ptrForEdge(site, nnn, e.from(), e.to()), claimedExit) )
+                        list.remove(e);
+                }
+            }
+        }
+        for( Edge e : edges ) {
+            if( claimedExit.contains(e.text()) ) {
+                rec.frees.add(new InsertedFree(d, null, null, e.text(), "SKIPPED",
+                    "phiJoin-claimed: exit edge already freed by the join-Phi free", null));
+                continue;
+            }
+            insertSharedOnEdge(rec, site, nnn, d, e, ptrForEdge(site, nnn, e.from(), e.to()));
+        }
         boolean anyInserted = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED"));
         if( !anyInserted && !crossEdges.isEmpty() ) {
             // By construction, not by counterexample: no in-function
             // edge placed a free, so the object outlives this function
             // and its death is in a caller. Try the caller frontier
             // edges (the CEGAR loop used to be the only route here).
-            for( Edge e : crossEdges )
+            for( Edge e : crossEdges ) {
+                if( claimedExit.contains(e.text()) ) {
+                    rec.frees.add(new InsertedFree(d, null, null, e.text(), "SKIPPED",
+                        "phiJoin-claimed: exit edge already freed by the join-Phi free", null));
+                    continue;
+                }
                 insertSharedOnEdge(rec, site, nnn, d, e, ptrForEdge(site, nnn, e.from(), e.to()));
+            }
             anyInserted = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED"));
         }
         if( !anyInserted ) {
@@ -2980,6 +3128,7 @@ public final class CpaFreeInsert {
             System.out.println("CEGAR mode " + mode + " iteration " + (iter+1) + ": totality false, "
                 + cexs.size() + " counterexample(s), fresh refinements: " + added + " " + fresh);
             if( r.ambiguity!=null ) System.out.println("  " + r.ambiguity.summary());
+            if( r.phiJoinSummary!=null ) System.out.println("  " + r.phiJoinSummary);
             if( !added ) {
                 System.out.println("CEGAR mode " + mode + ": no refinement applies to the remaining "
                     + cexs.size() + " failure(s); stopping.");
@@ -3082,6 +3231,7 @@ public final class CpaFreeInsert {
             + " | If-mem walk unblocked: " + r.memWalkUnblocked + " edge mem(s)");
         if( r.ambiguity!=null ) {
             System.out.println(r.ambiguity.summary());
+            if( r.phiJoinSummary!=null ) System.out.println(r.phiJoinSummary);
             int shown = 0;
             for( CpaEdgeAmbiguity.AmbiguousEdge e : r.ambiguity.edges() ) {
                 if( shown>=60 ) break;
