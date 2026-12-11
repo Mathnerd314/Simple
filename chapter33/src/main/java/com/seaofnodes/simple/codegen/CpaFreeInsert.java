@@ -1411,7 +1411,11 @@ public final class CpaFreeInsert {
             Map<CFGNode,Boolean> vmay = mayUseForValue(v, rec.site);
             for( InsertedFree f : vFrees ) {
                 if( f.afterBlock!=null && vmay.getOrDefault(f.afterBlock, false) ) {
-                    t.fail(label, "FREE-BEFORE-USE: value #"+v._nid+" still may-be-used after free at edge "+f.edge);
+                    t.fail(label, "FREE-BEFORE-USE: value #"+v._nid+" still may-be-used after free at edge "+f.edge
+                        + " (afterBlock#"+f.afterBlock._nid+" inLoop="+inLoop(f.afterBlock)
+                        + " defBlock#"+defBlock._nid+" inLoop="+inLoop(defBlock)
+                        + " afterReachesDef="+reaches(f.afterBlock, defBlock)
+                        + " defReachesAfter="+reaches(defBlock, f.afterBlock)+")");
                     return;
                 }
             }
