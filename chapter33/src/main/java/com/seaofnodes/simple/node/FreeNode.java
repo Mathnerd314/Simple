@@ -4,9 +4,15 @@ import com.seaofnodes.simple.codegen.*;
 import com.seaofnodes.simple.type.*;
 
 /**
+ *
+ * Theory role: the zero-&gt;freed transition made concrete -- one
+ * node per static free the frontier classification authorized.
+ * Lifecycle: not-yet-allocated, many/one/zero uses-remaining,
+ * freed; this node is the last step, and it must fire exactly
+ * once per object.
  * FreeNode: a compiler-inserted call to libc {@code free(ptr)}.
  *
- * <p>Mode 1 of the CpaFreeInsert pass (heap + free insertion) creates one
+ * <p>Mode 1 of the FreeInsertion pass (heap + free insertion) creates one
  * FreeNode per heap allocation site at the CPA frontier: the first control
  * point where the object can no longer be used. The node is a CallNode to
  * the {@code free} extern, with inputs [ctrl, mem, ptr(New)] and outputs

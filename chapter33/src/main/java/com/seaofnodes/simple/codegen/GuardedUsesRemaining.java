@@ -5,10 +5,15 @@ import java.util.*;
 import java.util.function.Function;
 
 /** Statement-level positions and predicate-guarded may-use, on top of
- *  CpaFree's block-level analysis.
+ *
+ *  Theory role: uses-remaining under branch guards, at statement
+ *  granularity.  Guard resolution is the transition kind where
+ *  potential uses are disproven by a branch outcome, so
+ *  many-&gt;zero in one step is possible here and nowhere else.
+ *  FirstNonUseAnalysis's block-level analysis.
  *
  *  <h2>Why block-level is not enough</h2>
- *  CpaFree's frontier is a set of CFG edges between block heads: may-use
+ *  FirstNonUseAnalysis's frontier is a set of CFG edges between block heads: may-use
  *  goes true -&gt; false across the edge. That conflates everything that
  *  happens inside a block: a use in the middle of a block and a use at
  *  its end are the same "block may-use", and a free placed at a block
@@ -75,7 +80,7 @@ import java.util.function.Function;
  *  A guard longer than {@link #MAX_GUARD_LITS} literals likewise widens
  *  to top.
  */
-public final class CpaStmt {
+public final class GuardedUsesRemaining {
 
     /** Max guard-sets kept per (site, block); overflow widens to top. */
     public static final int MAX_GUARDS = 8;
@@ -100,12 +105,12 @@ public final class CpaStmt {
 
     private final Map<CFGNode,List<Node>> _stmtOrderCache = new IdentityHashMap<>();
     /** Guarded may-use state per site, computed lazily by
-     *  {@link #guardedState} via a worklist (never a full rescan:
+     *  {@link #guardSetsByBlock} via a worklist (never a full rescan:
      *  the rescan form took minutes on TicTacToe+sys). */
     private final Map<PointsTo.Site,Map<CFGNode,Set<Set<Integer>>>> _guardedPerSite = new IdentityHashMap<>();
     private Map<CFGNode,Map<PointsTo.Site,Set<Set<Integer>>>> _guarded;
 
-    public CpaStmt(List<Node> all, List<CFGNode> cfg,
+    public GuardedUsesRemaining(List<Node> all, List<CFGNode> cfg,
                    Map<CFGNode,List<CFGNode>> succ, Map<CFGNode,List<CFGNode>> pred,
                    Map<PointsTo.Site,Set<Node>> useNodes,
                    Map<PointsTo.Site,Set<CFGNode>> useBlocks,
@@ -116,7 +121,7 @@ public final class CpaStmt {
         // Loop Ifs, computed once per LoopNode (reverse-reachable from
         // the header, intersected with header-dominated): calling the
         // passed inLoop() per If would re-run a whole-CFG BFS per
-        // (If, Loop) pair. idom() is safe here -- CpaStmt is built on
+        // (If, Loop) pair. idom() is safe here -- GuardedUsesRemaining is built on
         // the original graph, before any insertion splice.
         for( CFGNode l : _cfg ) {
             if( !(l instanceof LoopNode) || l instanceof StartNode ) continue;
@@ -259,7 +264,7 @@ public final class CpaStmt {
     }
 
     /** Last use statement of a site in a block, in statement order. */
-    public Node lastUseStmt(PointsTo.Site site, CFGNode head) {
+    public Node lastUseStatement(PointsTo.Site site, CFGNode head) {
         Set<Node> uses = _useNodes.get(site);
         if( uses==null ) return null;
         Node last = null;
@@ -318,7 +323,7 @@ public final class CpaStmt {
      *  may-use -- pruning lost, never soundness). */
     public static final int MAX_WORKLIST_STEPS = 200_000;
 
-    public Map<CFGNode,Set<Set<Integer>>> guardedState(PointsTo.Site site) {
+    public Map<CFGNode,Set<Set<Integer>>> guardSetsByBlock(PointsTo.Site site) {
         Map<CFGNode,Set<Set<Integer>>> cached = _guardedPerSite.get(site);
         if( cached!=null ) return cached;
         Map<CFGNode,Set<Set<Integer>>> st = new IdentityHashMap<>();
@@ -373,7 +378,7 @@ public final class CpaStmt {
         Map<CFGNode,Map<PointsTo.Site,Set<Set<Integer>>>> st = new IdentityHashMap<>();
         for( CFGNode c : _cfg ) st.put(c, new IdentityHashMap<>());
         for( PointsTo.Site site : _useBlocks.keySet() ) {
-            Map<CFGNode,Set<Set<Integer>>> per = guardedState(site);
+            Map<CFGNode,Set<Set<Integer>>> per = guardSetsByBlock(site);
             for( CFGNode c : _cfg ) {
                 Set<Set<Integer>> gs = per.get(c);
                 if( gs!=null && !gs.isEmpty() ) st.get(c).put(site, gs);
@@ -384,8 +389,8 @@ public final class CpaStmt {
     }
 
     /** Is there a satisfiable guard for this site at block c? */
-    public boolean guardedMayAt(CFGNode c, PointsTo.Site site) {
-        for( Set<Integer> g : guardedState(site).getOrDefault(c, Set.of()) )
+    public boolean usesMayRemainUnderGuards(CFGNode c, PointsTo.Site site) {
+        for( Set<Integer> g : guardSetsByBlock(site).getOrDefault(c, Set.of()) )
             if( satisfiable(g) ) return true;
         return false;
     }
@@ -393,7 +398,7 @@ public final class CpaStmt {
     /** Sites with at least one satisfiable guard at block c: the
      *  guarded may-use set. A site whose every guard is contradictory
      *  (non-loop If taken both ways on every path) is NOT may-used here. */
-    public Set<PointsTo.Site> guardedMayAt(CFGNode c) {
+    public Set<PointsTo.Site> usesMayRemainUnderGuards(CFGNode c) {
         Map<PointsTo.Site,Set<Set<Integer>>> m = guardedMay().get(c);
         if( m==null ) return Set.of();
         Set<PointsTo.Site> out = new HashSet<>();
@@ -406,14 +411,14 @@ public final class CpaStmt {
 
     /** Guarded frontier edges for a site ("from->to" / "from->end"):
      *  edges where guarded may-use goes true -&gt; false. Every
-     *  may-false successor gets an edge (see CpaFree.decide()'s note
+     *  may-false successor gets an edge (see FirstNonUseAnalysis.classifySites()'s note
      *  on the old break-out bug -- the same fix applies here). */
-    public List<String> guardedFrontier(PointsTo.Site site) {
+    public List<String> frontierUnderGuards(PointsTo.Site site) {
         List<String> frontier = new ArrayList<>();
         for( CFGNode c : _cfg ) {
-            if( !guardedMayAt(c, site) ) continue;
+            if( !usesMayRemainUnderGuards(c, site) ) continue;
             for( CFGNode s : _succ.getOrDefault(c, List.of()) ) {
-                if( !guardedMayAt(s, site) ) frontier.add(c._nid + "->" + s._nid);
+                if( !usesMayRemainUnderGuards(s, site) ) frontier.add(c._nid + "->" + s._nid);
             }
             if( _succ.getOrDefault(c, List.of()).isEmpty() )
                 frontier.add(c._nid + "->end");
@@ -426,7 +431,7 @@ public final class CpaStmt {
      *  guarded may-use at B's successors. (Loop backedges make the
      *  successor check true for loop-carried uses, so this correctly
      *  refuses a mid-block free there.) */
-    public boolean useReachableAfterStmt(PointsTo.Site site, CFGNode head, Node u) {
+    public boolean usesRemainAfterStatement(PointsTo.Site site, CFGNode head, Node u) {
         Set<Node> uses = _useNodes.get(site);
         if( uses!=null ) {
             List<Node> order = stmtOrder(head);
@@ -436,7 +441,7 @@ public final class CpaStmt {
                     if( uses.contains(order.get(i)) ) return true;
         }
         for( CFGNode s : _succ.getOrDefault(head, List.of()) )
-            if( guardedMayAt(s).contains(site) ) return true;
+            if( usesMayRemainUnderGuards(s).contains(site) ) return true;
         return false;
     }
 }

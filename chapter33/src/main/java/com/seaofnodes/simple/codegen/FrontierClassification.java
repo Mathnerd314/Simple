@@ -3,27 +3,32 @@ package com.seaofnodes.simple.codegen;
 import com.seaofnodes.simple.node.*;
 import java.util.*;
 
-/** Edge-CEGAR ambiguity records: what "ambiguous edge" means in this
+/** Edge-CEGAR frontierClassification records: what "ambiguous edge" means in this
+ *
+ *  Theory role: the split-or-check decision, measured.  A frontier
+ *  edge whose abstract state still merges zero-uses-remaining
+ *  with uses-remaining is unresolved; this class enumerates those
+ *  edges and names why each cannot yet take a static free.
  *  pass, and the measurement of the GUARD class.
  *
  *  <h2>Boundary</h2>
  *  This class refines the PASS's own CFG view -- the {@code _succ} /
- *  frontier-edge view that {@link CpaFreeInsert} builds over Simple's
+ *  frontier-edge view that {@link FreeInsertion} builds over Simple's
  *  graph -- never Simple's CFG representation. A "split edge" here is
  *  a refined placement decision (free a different value, at a
  *  different frontier edge of the same site, or with a different mem
- *  lookup) recorded in {@link CpaFreeInsert.Refinements}; no
+ *  lookup) recorded in {@link FreeInsertion.StateSplits}; no
  *  {@code RegionNode} / {@code CProjNode} is created, moved, or
  *  rewired by the refinement itself. The FreeNode splice that follows
  *  a refinement is the ordinary insertion splice.
  *
  *  <h2>Ambiguity definition (as implemented)</h2>
  *  For a site X and a frontier edge c-&gt;s of X (from
- *  {@code Decision.guardedFrontier}), the edge is RESOLVED iff an
+ *  {@code SiteDecision.frontierUnderGuards}), the edge is RESOLVED iff an
  *  INSERTED free exists for that exact edge text in the site's record
  *  (a shared free owned by another site counts: the object is freed
  *  on that edge), or the edge was refined-away by an applied
- *  refinement (a {@code phiJoin-refined:} note). Otherwise it is
+ *  refinement (a {@code phiJoinSites-refined:} note). Otherwise it is
  *  AMBIGUOUS, with exactly one cause, in precedence order:
  *  <ul>
  *  <li>FIELD_LOAD -- the edge's skip note is "needs field-load
@@ -45,7 +50,7 @@ import java.util.*;
  *      object is live.</li>
  *  <li>CTRL_SHAPE -- the edge's skip note is "successor ctrl input
  *      is not the edge source".</li>
- *  <li>GUARD -- the guard-ambiguity measurement below fires for the
+ *  <li>GUARD -- the guard-frontierClassification measurement below fires for the
  *      edge (and no mechanical cause above applies).</li>
  *  <li>LOOP_CARRIED -- the site is SKIPPED and the statement
  *      fallback's gate refused every use block (a use is reachable
@@ -74,16 +79,16 @@ import java.util.*;
  *  TicTacToe every such edge already has one, so the edge count
  *  is 0 while the site count is not; both numbers are reported.
  */
-public final class CpaEdgeAmbiguity {
+public final class FrontierClassification {
 
     /** Why a frontier edge has no free. */
-    public enum Cause {
+    public enum UnresolvedCause {
         PHI_DISAGREE, NO_MEM_IF, GUARD, LOOP_CARRIED, FIELD_LOAD, CTRL_SHAPE, OTHER
     }
 
     /** One ambiguous (site, frontier edge) pair. */
-    public record AmbiguousEdge(
-        int siteNid, String edge, Cause cause, String datum, boolean refinable) {
+    public record UnresolvedFrontierEdge(
+        int siteNid, String edge, UnresolvedCause cause, String datum, boolean refinable) {
         @Override public String toString() {
             return "new#" + siteNid + " " + edge + " " + cause
                 + (datum==null ? "" : " [" + datum + "]")
@@ -91,13 +96,13 @@ public final class CpaEdgeAmbiguity {
         }
     }
 
-    /** One guard-ambiguity measurement for an edge (task definition
+    /** One guard-frontierClassification measurement for an edge (task definition
      *  (C)): the edge is guard-ambiguous iff the guarded state at c
      *  contains &gt;=2 satisfiable guards disagreeing on some literal
      *  L AND guarded may-use at s differs across the guard classes
      *  (a use is reachable from s under guards consistent with L but
      *  not under guards consistent with ¬L, or vice versa). */
-    public record GuardMeasurement(
+    public record GuardSplitMeasurement(
         boolean ambiguous, int ifNid, int arm, boolean ifDominatesEdge) {}
 
     /** Everything one run's detection found. {@code entryArtifacts}
@@ -114,32 +119,32 @@ public final class CpaEdgeAmbiguity {
      *  -- loop-carried uses, the site-level LOOP_CARRIED signal (see
      *  the class javadoc: the edge-level count can be 0 while this
      *  is not). */
-    public record AmbiguityReport(
-        List<AmbiguousEdge> edges, Map<Cause,Integer> byCause,
-        int resolvedEdges, int frontierEdges, int guardAmbiguous,
+    public record FrontierClassificationReport(
+        List<UnresolvedFrontierEdge> edges, Map<UnresolvedCause,Integer> byUnresolvedCause,
+        int resolvedEdges, int firstNonUseEdges, int guardAmbiguous,
         int factorySitesExcluded, int entryArtifacts, int outOfScope,
         int loopCarriedSites) {
-        public int ambiguousCount() { return edges.size(); }
-        public int actionableAmbiguous() { return edges.size() - entryArtifacts - outOfScope; }
+        public int unresolvedCount() { return edges.size(); }
+        public int actionableUnresolved() { return edges.size() - entryArtifacts - outOfScope; }
         public String summary() {
             StringBuilder sb = new StringBuilder();
-            sb.append("edge-ambiguity: ").append(ambiguousCount()).append(" ambiguous / ")
-              .append(frontierEdges).append(" frontier edges (")
+            sb.append("edge-ambiguity: ").append(unresolvedCount()).append(" ambiguous / ")
+              .append(firstNonUseEdges).append(" frontier edges (")
               .append(resolvedEdges).append(" resolved, ")
-              .append(actionableAmbiguous()).append(" actionable), guard-ambiguous=")
+              .append(actionableUnresolved()).append(" actionable), guard-ambiguous=")
               .append(guardAmbiguous).append(", factory sites excluded=")
               .append(factorySitesExcluded).append(", entry artifacts=")
               .append(entryArtifacts).append(", out-of-scope=")
               .append(outOfScope).append(", loop-carried sites=")
               .append(loopCarriedSites);
-            for( Cause c : Cause.values() )
-                sb.append(" ").append(c).append("=").append(byCause.getOrDefault(c, 0));
+            for( UnresolvedCause c : UnresolvedCause.values() )
+                sb.append(" ").append(c).append("=").append(byUnresolvedCause.getOrDefault(c, 0));
             return sb.toString();
         }
     }
 
     /** Purity of a join Phi for one site, from PointsTo facts. */
-    public enum PhiPurity {
+    public enum PhiSitePurity {
         /** Points-to is exactly this site, no unknown. */
         PURE,
         /** Points-to mentions several sites, or unknown. Freeing it
@@ -154,45 +159,45 @@ public final class CpaEdgeAmbiguity {
     }
 
     /** A join Phi candidate for a not-placeable edge pointer. */
-    public record PhiInfo(Node phi, CFGNode join, PhiPurity purity) {}
+    public record PhiInfo(Node phi, CFGNode join, PhiSitePurity purity) {}
 
     /** Purity of a Phi's points-to for one site. */
-    public static PhiPurity purityOf(PointsTo.Points phiPts, PointsTo.Site site) {
-        if( phiPts==null ) return PhiPurity.UNTRACKED;
-        if( phiPts._unknown ) return PhiPurity.MULTI;
-        if( phiPts._sites.size()==1 && phiPts._sites.contains(site) ) return PhiPurity.PURE;
-        if( phiPts._sites.isEmpty() ) return PhiPurity.UNTRACKED;
-        return PhiPurity.MULTI;
+    public static PhiSitePurity purityOf(PointsTo.Points phiPts, PointsTo.Site site) {
+        if( phiPts==null ) return PhiSitePurity.UNTRACKED;
+        if( phiPts._unknown ) return PhiSitePurity.MULTI;
+        if( phiPts._sites.size()==1 && phiPts._sites.contains(site) ) return PhiSitePurity.PURE;
+        if( phiPts._sites.isEmpty() ) return PhiSitePurity.UNTRACKED;
+        return PhiSitePurity.MULTI;
     }
 
     // ---- GUARD measurement -------------------------------------------
     //
-    // G = guardedState(X) at c. Two guards disagree on literal L iff
+    // G = guardSetsByBlock(X) at c. Two guards disagree on literal L iff
     // one contains L and another (both satisfiable) contains L^1.
     // Guarded may-use at s under class L: some guard g of
-    // guardedState(X) at s has g ∪ {L} satisfiable (the guard the use
+    // guardSetsByBlock(X) at s has g ∪ {L} satisfiable (the guard the use
     // is reachable under is consistent with taking arm L). The classes
     // differ iff exactly one side has such a guard. Loop Ifs never
-    // contradict (CpaStmt.satisfiable ignores them), so a disagreement
+    // contradict (GuardedUsesRemaining.satisfiable ignores them), so a disagreement
     // on a loop If alone can never make the classes differ -- the
     // measurement inherits that soundness rule.
 
-    /** Measure guard-ambiguity for edge c-&gt;s of site X. {@code
-     *  stmt} is the run's CpaStmt; {@code ifBlockOf} maps an If nid
+    /** Measure guard-frontierClassification for edge c-&gt;s of site X. {@code
+     *  stmt} is the run's GuardedUsesRemaining; {@code ifBlockOf} maps an If nid
      *  to the If node's block head (the caller resolves it from its
      *  node table); {@code dominates} answers whether the first block
      *  dominates the second. The dominance test is only consulted
      *  when the edge is ambiguous. */
-    public static GuardMeasurement measureGuard(CpaStmt stmt, PointsTo.Site site,
+    public static GuardSplitMeasurement measureGuardSplit(GuardedUsesRemaining stmt, PointsTo.Site site,
                                                 CFGNode c, CFGNode s,
                                                 java.util.function.Function<Integer,CFGNode> ifBlockOf,
                                                 java.util.function.BiPredicate<CFGNode,CFGNode> dominates) {
-        if( stmt==null || c==null || s==null ) return new GuardMeasurement(false, -1, -1, false);
-        Map<CFGNode,Set<Set<Integer>>> gs = stmt.guardedState(site);
+        if( stmt==null || c==null || s==null ) return new GuardSplitMeasurement(false, -1, -1, false);
+        Map<CFGNode,Set<Set<Integer>>> gs = stmt.guardSetsByBlock(site);
         Set<Set<Integer>> atC = gs.getOrDefault(c, Set.of());
         List<Set<Integer>> satC = new ArrayList<>();
         for( Set<Integer> g : atC ) if( stmt.satisfiable(g) ) satC.add(g);
-        if( satC.size() < 2 ) return new GuardMeasurement(false, -1, -1, false);
+        if( satC.size() < 2 ) return new GuardSplitMeasurement(false, -1, -1, false);
         Set<Integer> lits = new HashSet<>();
         for( Set<Integer> g : satC ) lits.addAll(g);
         Set<Set<Integer>> atS = gs.getOrDefault(s, Set.of());
@@ -212,10 +217,10 @@ public final class CpaEdgeAmbiguity {
                     CFGNode ifB = ifBlockOf.apply(ifNid);
                     if( ifB!=null ) dom = dominates.test(ifB, headOf(c));
                 }
-                return new GuardMeasurement(true, ifNid, l & 1, dom);
+                return new GuardSplitMeasurement(true, ifNid, l & 1, dom);
             }
         }
-        return new GuardMeasurement(false, -1, -1, false);
+        return new GuardSplitMeasurement(false, -1, -1, false);
     }
 
     private static CFGNode headOf(CFGNode c) {
@@ -227,7 +232,7 @@ public final class CpaEdgeAmbiguity {
         return c;
     }
 
-    private static boolean mayUnder(CpaStmt stmt, Set<Set<Integer>> atS, int lit) {
+    private static boolean mayUnder(GuardedUsesRemaining stmt, Set<Set<Integer>> atS, int lit) {
         for( Set<Integer> g : atS ) {
             Set<Integer> g2 = new HashSet<>(g);
             g2.add(lit);

@@ -1,6 +1,6 @@
 # CPA free-insertion test programs
 
-Programs for the CPA free-insertion pass (`CpaFree` / `CpaFreeInsert`).
+Programs for the CPA free-insertion pass (`FirstNonUseAnalysis` / `FreeInsertion`).
 Most are verbatim from Chapter33Test; `phiuse.smp` and
 `phiuse-oneif.smp` are the crafted Phi-predicate cases;
 `retention-native.smp`, `retention-unknown.smp` and
@@ -11,7 +11,7 @@ AllocationSignaturesTest retention cases, verbatim.
 written for the Dec 18 club: a documented known break, below.
 
 The JUnit home for these cases is
-`chapter33/src/test/java/com/seaofnodes/simple/CpaFreeTest.java`,
+`chapter33/src/test/java/com/seaofnodes/simple/FirstNonUseTest.java`,
 following Cliff's AllocationChoicesTest/AllocationSignaturesTest
 convention (inline source strings). This folder stays as-is for
 running the driver on files with the `graph`/`c` flags; the test
@@ -33,26 +33,26 @@ chapter33/cpa-programs/build.sh
 ## Run
 
 ```sh
-java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
+java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.FreeInsertion \
   chapter33/cpa-programs/phiuse-oneif.smp 1
-java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
+java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.FreeInsertion \
   chapter33/cpa-programs/box.smp 42
-java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
+java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.FreeInsertion \
   chapter33/cpa-programs/factory.smp 42
-java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
+java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.FreeInsertion \
   chapter33/cpa-programs/loopcell.smp 42
-java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
+java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.FreeInsertion \
   chapter33/cpa-programs/tictactoe.smp 0 chapter33/src/main/smp
-java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
+java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.FreeInsertion \
   chapter33/cpa-programs/personarray.smp 42 both c
 ```
 
-Driver usage: `CpaFreeInsert <program.smp> [arg] [sysdir] [mode: 1|2|both] [nocegar] [graph] [c]`.
+Driver usage: `FreeInsertion <program.smp> [arg] [sysdir] [mode: 1|2|both] [nocegar] [graph] [c]`.
 Mode 1 is heap + inserted free; mode 2 is the stack/region refinement.
 Expected: box Eval2 42, factory 85, loopcell 41 (mode-1 totality
 passes), phiuse-oneif prints the discovered predicate
 `use iff (arg==1 AND Phi#183!=null)`, TicTacToe Eval2 1 (~13 s).
-The retention programs decide RETAINED in both modes: no FreeNode,
+The retention programs classifySites RETAINED in both modes: no FreeNode,
 totality FAIL with a named RETAINED failure -- the Box escapes to a
 native/retain call or a non-entry-confined static, so freeing it at
 the visible frontier would speculate the other side does not retain
@@ -73,7 +73,7 @@ non-use.  The missing mechanism is copies-in-this-array
 multiplicity (0/1/many) updated at container mutation, freeing
 when an overwrite takes the old occupant to 0 (arg=42 wants 26
 such frees + 7 after the final print).  Full writeup in the
-`personarray.smp` header; `CpaFreeTest.testPersonArrayKnownBreak`
+`personarray.smp` header; `FirstNonUseTest.testPersonArrayKnownBreak`
 asserts this current behavior, labelled as the break it is.
 
 ## Before/after graph output (`graph` flag)
@@ -91,7 +91,7 @@ DATA gray dotted. The driver prints the exact render commands
 and renders the SVGs itself if `dot` is on PATH:
 
 ```sh
-java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
+java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.FreeInsertion \
   chapter33/cpa-programs/phiuse-oneif.smp 1 graph
 dot -Tsvg -o chapter33/cpa-programs/phiuse-oneif-mode1-before.svg \
             chapter33/cpa-programs/phiuse-oneif-mode1-before.dot
@@ -137,7 +137,7 @@ not dressed into C print as Cliff's IRPrinter line, verbatim,
 in a comment.
 
 ```sh
-java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
+java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.FreeInsertion \
   chapter33/cpa-programs/phiuse.smp 1 c
 ```
 
@@ -170,7 +170,7 @@ not per instance, so factory_local reports 1 false positive
 reports violations, mostly factory-value fallback frees whose
 uses are other instances -- see try2-port-notes.md.
 
-## Tests (CpaFreeTest)
+## Tests (FirstNonUseTest)
 
 `make` cannot run it yet: `make build` in chapter33 fails compiling
 main, because the analysis classes (main) import `Eval2` (test) --
@@ -182,11 +182,11 @@ JUnitCore run (from the repo root):
 ```sh
 chapter33/cpa-programs/build.sh
 javac -cp /tmp/son-try2:chapter33/lib/junit-4.12.jar -d /tmp/son-try2 \
-  chapter33/src/test/java/com/seaofnodes/simple/CpaFreeTest.java
+  chapter33/src/test/java/com/seaofnodes/simple/FirstNonUseTest.java
 java -cp /tmp/son-try2:chapter33/lib/junit-4.12.jar:chapter33/lib/hamcrest-core-1.3.jar \
-  org.junit.runner.JUnitCore com.seaofnodes.simple.CpaFreeTest
+  org.junit.runner.JUnitCore com.seaofnodes.simple.FirstNonUseTest
 # OK (7 tests)
 ```
 
-The Makefile's test groups wildcard `*Test.java`, so CpaFreeTest
+The Makefile's test groups wildcard `*Test.java`, so FirstNonUseTest
 joins group 7 automatically once `make` can build main.

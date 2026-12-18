@@ -7,6 +7,12 @@ import java.util.*;
 
 /** Phi predicate discovery for CEGAR (Allan's example, Dec 10, 2026).
  *
+ *  Theory role: predicate synthesis for splitting the zero state.
+ *  The synthesized predicate P characterizes exactly the concrete
+ *  states where uses-remaining is zero, so {@code if (P) free(p)}
+ *  is sound; P over locals is discharged statically, P over heap
+ *  multiplicity would residualize as a copies-in-container counter.
+ *
  *  The case: an allocation's value flows into a Phi at a join, and is
  *  used on one side under guard X and on the other under guard Y.
  *  At the join the may-use is ambiguous -- the analysis cannot tell
@@ -17,7 +23,7 @@ import java.util.*;
  *
  *  What is discovered, exactly: the predicate is the DNF of the guard
  *  conjunctions under which a use of the site is reachable by leaving
- *  the Phi's join Region, taken from {@link CpaStmt#guardedState} --
+ *  the Phi's join Region, taken from {@link GuardedUsesRemaining#guardSetsByBlock} --
  *  the same guarded may-use the frontier is built from. Each conjunction
  *  is a set of branch literals {@code (If nid << 1) | arm}; a
  *  conjunction is a path from the join to a use, and the disjunction
@@ -30,11 +36,11 @@ import java.util.*;
  *
  *  The split is a classification of frontier edges, not a rewrite of
  *  Simple's CFG (the pass's own CFG view cannot be split directly --
- *  see the note in {@link CpaFreeInsert#memAtEdge}): an edge c-&gt;s
- *  reachable from the join is a NOT_USE edge iff no disjunct of the
+ *  see the note in {@link FreeInsertion#memAtEdge}): an edge c-&gt;s
+ *  reachable from the join is a ZERO_USES_REMAIN edge iff no disjunct of the
  *  predicate is satisfiable together with the path guard accumulated
  *  from the join to that edge (forward fixpoint, {@link #pathGuards}).
- *  On a NOT_USE edge the free goes at the split point -- the edge
+ *  On a ZERO_USES_REMAIN edge the free goes at the split point -- the edge
  *  itself -- with its mem supplied by the downstream-consumer lookup
  *  (memAtEdge case 5); on a USE edge the existing placement (free
  *  after the last use downstream) applies. The totality checker is
@@ -45,11 +51,11 @@ import java.util.*;
  *  rather than a branch outcome), discovery reports the branch
  *  disjunction it found and the data-value cases are the next step,
  *  not done here. */
-public final class CpaPhiPred {
+public final class FreePredicateSynthesis {
 
     /** One discovered predicate: the use condition for a site's Phi
      *  at its join Region, as a DNF over branch literals. */
-    public record PhiPredicate(Node phi, CFGNode join, List<Set<Integer>> disjuncts) {
+    public record FreePredicate(Node phi, CFGNode join, List<Set<Integer>> disjuncts) {
         /** Human-readable form, e.g.
          *  {@code use iff (arg==1 AND Phi#183!=null) OR (arg==2 AND Phi#183!=null)}.
          *  The byNid map resolves If nids to their guard text; without
@@ -139,7 +145,7 @@ public final class CpaPhiPred {
      *  Region. The predicate is the DNF of the guard conjunctions
      *  under which a use of the site is reachable by LEAVING the
      *  join: each successor's guard sets from
-     *  {@link CpaStmt#guardedState}, extended by the join-&gt;successor
+     *  {@link GuardedUsesRemaining#guardSetsByBlock}, extended by the join-&gt;successor
      *  edge literal. It is deliberately NOT the guard sets at the
      *  join itself: those include uses at/before the join (the
      *  constructor's initializing stores, the Phi's own
@@ -147,17 +153,17 @@ public final class CpaPhiPred {
      *  make the predicate trivially true. A use at the join is
      *  already behind any free placed on a downstream edge, so it
      *  says nothing about the split. Returns null when there is
-     *  nothing to discover: no use reachable downstream of the join
+     *  nothing to synthesizeFreePredicate: no use reachable downstream of the join
      *  (empty DNF), or the use is unconditional downstream (the DNF
      *  contains the empty conjunction -- the use happens on every
      *  path out of the join, so there is no split to make). */
-    public static PhiPredicate discover(CpaStmt stmt, PointsTo.Site site, Node phi, CFGNode join,
+    public static FreePredicate synthesizeFreePredicate(GuardedUsesRemaining stmt, PointsTo.Site site, Node phi, CFGNode join,
                                         Map<CFGNode,List<CFGNode>> succ) {
         if( stmt==null || site==null || phi==null || join==null || succ==null ) return null;
         List<Set<Integer>> ds = new ArrayList<>();
         for( CFGNode s : succ.getOrDefault(join, List.of()) ) {
             int l = edgeLit(join, s);
-            for( Set<Integer> g : stmt.guardedState(site).getOrDefault(s, Set.of()) ) {
+            for( Set<Integer> g : stmt.guardSetsByBlock(site).getOrDefault(s, Set.of()) ) {
                 Set<Integer> d = new HashSet<>(g);
                 if( l >= 0 ) d.add(l);
                 if( d.isEmpty() ) return null; // unconditional use downstream: no split
@@ -174,35 +180,35 @@ public final class CpaPhiPred {
             for( Set<Integer> k : kept ) if( d.containsAll(k) ) { subsumed = true; break; }
             if( !subsumed ) kept.add(d);
         }
-        return new PhiPredicate(phi, join, kept);
+        return new FreePredicate(phi, join, kept);
     }
 
     // ---- forward path guards (from the join) -----------------------
 
     /** Branch literal of edge c-&gt;s, or -1 when the edge carries none
      *  (only If -&gt; CProj edges carry a literal). Mirrors
-     *  {@link CpaStmt#edgeLit}, which is private. */
+     *  {@link GuardedUsesRemaining#edgeLit}, which is private. */
     static int edgeLit(CFGNode c, CFGNode s) {
         if( s instanceof CProjNode p && p.in(0) instanceof IfNode iff )
-            return CpaStmt.lit(iff._nid, p._idx);
+            return GuardedUsesRemaining.lit(iff._nid, p._idx);
         return -1;
     }
 
     /** Insert a guard into a guard-set with subsumption + cap.
-     *  Mirrors {@link CpaStmt#addGuard} (private there): a guard that
+     *  Mirrors {@link GuardedUsesRemaining#addGuard} (private there): a guard that
      *  is a superset of an existing guard adds nothing; existing
      *  supersets are dropped; on overflow the set widens to top. */
     private static boolean addGuard(Set<Set<Integer>> set, Set<Integer> g0) {
-        final Set<Integer> g = g0.size() > CpaStmt.MAX_GUARD_LITS ? Set.of() : g0;
+        final Set<Integer> g = g0.size() > GuardedUsesRemaining.MAX_GUARD_LITS ? Set.of() : g0;
         for( Set<Integer> e : set )
             if( e.size() <= g.size() && g.containsAll(e) ) return false;
         set.removeIf(e -> e.size() >= g.size() && e.containsAll(g));
         set.add(g);
-        if( set.size() > CpaStmt.MAX_GUARDS ) {
+        if( set.size() > GuardedUsesRemaining.MAX_GUARDS ) {
             List<Set<Integer>> sorted = new ArrayList<>(set);
             sorted.sort(Comparator.comparingInt(Set::size));
             set.clear();
-            set.addAll(sorted.subList(0, CpaStmt.MAX_GUARDS));
+            set.addAll(sorted.subList(0, GuardedUsesRemaining.MAX_GUARDS));
             for( Set<Integer> e : set )
                 if( e.isEmpty() ) { set.clear(); set.add(Set.of()); break; }
         }
@@ -224,7 +230,7 @@ public final class CpaPhiPred {
         int steps = 0;
         while( !work.isEmpty() ) {
             CFGNode c = work.pop();
-            if( ++steps > CpaStmt.MAX_WORKLIST_STEPS ) break; // widen lost; callers treat missing as unknown
+            if( ++steps > GuardedUsesRemaining.MAX_WORKLIST_STEPS ) break; // widen lost; callers treat missing as unknown
             for( CFGNode s : succ.getOrDefault(c, List.of()) ) {
                 int l = edgeLit(c, s);
                 Set<Set<Integer>> tgt = st.computeIfAbsent(s, k -> new HashSet<>());
@@ -258,7 +264,7 @@ public final class CpaPhiPred {
     }
 
     /** Split classification of one edge under the predicate.
-     *  NOT_USE: no disjunct of the predicate is satisfiable together
+     *  ZERO_USES_REMAIN: no disjunct of the predicate is satisfiable together
      *  with any path guard of the edge -- no use can be reached via
      *  this edge, so the free goes at the split point (the edge).
      *  USE: some disjunct is consistent with the edge's path guard --
@@ -267,16 +273,16 @@ public final class CpaPhiPred {
      *  reachable from the join in the forward fixpoint (entry
      *  artifact, other-function edge) -- the predicate says nothing
      *  about it. */
-    public enum EdgeClass { USE, NOT_USE, UNKNOWN }
+    public enum FrontierEdgeClass { USE, ZERO_USES_REMAIN, UNKNOWN }
 
-    public static EdgeClass classify(CpaStmt stmt, PhiPredicate pred, Set<Set<Integer>> edgeGuards) {
-        if( edgeGuards.isEmpty() ) return EdgeClass.UNKNOWN;
+    public static FrontierEdgeClass classifyFrontierEdge(GuardedUsesRemaining stmt, FreePredicate pred, Set<Set<Integer>> edgeGuards) {
+        if( edgeGuards.isEmpty() ) return FrontierEdgeClass.UNKNOWN;
         for( Set<Integer> eg : edgeGuards )
             for( Set<Integer> d : pred.disjuncts() ) {
                 Set<Integer> both = new HashSet<>(eg);
                 both.addAll(d);
-                if( stmt.satisfiable(both) ) return EdgeClass.USE;
+                if( stmt.satisfiable(both) ) return FrontierEdgeClass.USE;
             }
-        return EdgeClass.NOT_USE;
+        return FrontierEdgeClass.ZERO_USES_REMAIN;
     }
 }

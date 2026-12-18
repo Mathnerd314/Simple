@@ -1,7 +1,7 @@
 package com.seaofnodes.simple;
 
-import com.seaofnodes.simple.codegen.CpaFreeInsert;
-import com.seaofnodes.simple.codegen.CpaFreeInsert.RunResult;
+import com.seaofnodes.simple.codegen.FreeInsertion;
+import com.seaofnodes.simple.codegen.FreeInsertion.RunResult;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import org.junit.Test;
@@ -10,7 +10,7 @@ import static org.junit.Assert.*;
 /** CPA free-insertion tests, in the AllocationChoicesTest /
  *  AllocationSignaturesTest convention: inline source strings, driven
  *  through the pass end to end (CEGAR loop, insertion, totality,
- *  Eval2, scheduled-order check) via CpaFreeInsert.runProgram.
+ *  Eval2, scheduled-order check) via FreeInsertion.runProgram.
  *
  *  The same programs also live as files in chapter33/cpa-programs/,
  *  where Allan runs the driver on them with the graph/c flags; this
@@ -23,7 +23,7 @@ import static org.junit.Assert.*;
  *  failure: the ? guard does not narrow), unknown (Eval2 NPE),
  *  arraydel (.del() syntax removed on ch33_try2), tictactoe (scale;
  *  covered by the driver baselines in cpa-programs/README.md). */
-public class CpaFreeTest {
+public class FirstNonUseTest {
 
     /** Run one mode, silencing the driver's stdout report; assertion
      *  messages carry the verdicts instead. */
@@ -31,7 +31,7 @@ public class CpaFreeTest {
         PrintStream out = System.out;
         try {
             System.setOut(new PrintStream(OutputStream.nullOutputStream()));
-            return CpaFreeInsert.runProgram(source, arg, null, mode);
+            return FreeInsertion.runProgram(source, arg, null, mode);
         } finally {
             System.setOut(out);
         }
@@ -54,8 +54,8 @@ public class CpaFreeTest {
             return new Box(((arg<<32)>>32)).n;
             """;
         // FIXED_SLOT: mode 1 inserts the free, mode 2 refines it away.
-        assertClean(run(source, 42, CpaFreeInsert.MODE_HEAP_FREE), "42", 1);
-        RunResult m2 = run(source, 42, CpaFreeInsert.MODE_STACK_REGION);
+        assertClean(run(source, 42, FreeInsertion.MODE_HEAP_FREE), "42", 1);
+        RunResult m2 = run(source, 42, FreeInsertion.MODE_STACK_REGION);
         assertClean(m2, "42", 0);
         assertEquals(1, m2.refinedSites);
     }
@@ -75,14 +75,14 @@ public class CpaFreeTest {
             val second=make_noInline(arg+1);
             return read_noInline(first)+read_noInline(second);
             """;
-        assertClean(run(source, 42, CpaFreeInsert.MODE_HEAP_FREE), "85", 2);
-        assertClean(run(source, 42, CpaFreeInsert.MODE_STACK_REGION), "85", 2);
+        assertClean(run(source, 42, FreeInsertion.MODE_HEAP_FREE), "85", 2);
+        assertClean(run(source, 42, FreeInsertion.MODE_STACK_REGION), "85", 2);
     }
 
     @Test public void testLoopCell() throws Exception {
         // Loop-carried list: mode 1 frees the OLD instance each
         // iteration plus the most-recent after the loop (2 FreeNodes,
-        // totality passes via CEGAR oldFree); mode 2 refines.
+        // totality passes via CEGAR abandonmentOldInstanceSites); mode 2 refines.
         String source = """
             struct Cell { Cell? next; i64 x; new Cell = { Cell? n, i64 x -> next=n; self.x=x;}; };
             val read_noInline = { Cell? c -> c ? c.x : 0;};
@@ -90,8 +90,8 @@ public class CpaFreeTest {
             for(int i=0;i<arg;i++) head = new Cell(head,i);
             return read_noInline(head);
             """;
-        assertClean(run(source, 42, CpaFreeInsert.MODE_HEAP_FREE), "41", 2);
-        RunResult m2 = run(source, 42, CpaFreeInsert.MODE_STACK_REGION);
+        assertClean(run(source, 42, FreeInsertion.MODE_HEAP_FREE), "41", 2);
+        RunResult m2 = run(source, 42, FreeInsertion.MODE_STACK_REGION);
         assertClean(m2, "41", 0);
         assertEquals(1, m2.refinedSites);
     }
@@ -109,14 +109,14 @@ public class CpaFreeTest {
             if (arg==2) r = r + (b ? b.n : 0);
             return r;
             """;
-        RunResult r = run(source, 1, CpaFreeInsert.MODE_HEAP_FREE);
+        RunResult r = run(source, 1, FreeInsertion.MODE_HEAP_FREE);
         assertClean(r, "7", 3);
-        assertNotNull(r.phiPredSummary);
-        assertTrue(r.phiPredSummary, r.phiPredSummary.contains("arg==1"));
-        assertClean(run(source, 0, CpaFreeInsert.MODE_HEAP_FREE), "0", 3);
-        assertClean(run(source, 2, CpaFreeInsert.MODE_HEAP_FREE), "7", 3);
-        assertClean(run(source, 42, CpaFreeInsert.MODE_HEAP_FREE), "0", 3);
-        assertClean(run(source, 1, CpaFreeInsert.MODE_STACK_REGION), "7", 0);
+        assertNotNull(r.freePredicateSummary);
+        assertTrue(r.freePredicateSummary, r.freePredicateSummary.contains("arg==1"));
+        assertClean(run(source, 0, FreeInsertion.MODE_HEAP_FREE), "0", 3);
+        assertClean(run(source, 2, FreeInsertion.MODE_HEAP_FREE), "7", 3);
+        assertClean(run(source, 42, FreeInsertion.MODE_HEAP_FREE), "0", 3);
+        assertClean(run(source, 1, FreeInsertion.MODE_STACK_REGION), "7", 0);
     }
 
     @Test public void testRetentionBoundaries() throws Exception {
@@ -164,8 +164,8 @@ public class CpaFreeTest {
             """,
         };
         for( String source : sources )
-            for( int mode : new int[]{CpaFreeInsert.MODE_HEAP_FREE,
-                                      CpaFreeInsert.MODE_STACK_REGION} ) {
+            for( int mode : new int[]{FreeInsertion.MODE_HEAP_FREE,
+                                      FreeInsertion.MODE_STACK_REGION} ) {
                 RunResult r = run(source, 3, mode);
                 assertEquals(0, r.freeCount);
                 assertEquals(1, r.retainedSites);
@@ -238,7 +238,7 @@ public class CpaFreeTest {
             };
             return run_noInline(arg);
             """;
-        RunResult m1 = run(source, 42, CpaFreeInsert.MODE_HEAP_FREE);
+        RunResult m1 = run(source, 42, FreeInsertion.MODE_HEAP_FREE);
         assertNull("Eval2 error: " + m1.evalError, m1.evalError);
         assertEquals("7321", String.valueOf(m1.evalResult));
         // Only the array is freed; both Person sites are skipped.
@@ -254,7 +254,7 @@ public class CpaFreeTest {
         assertNotNull(m1.schedViolations);
         assertTrue(m1.schedViolations.isEmpty());
         // Mode 2: retention to frame exit, totality true, no frees.
-        RunResult m2 = run(source, 42, CpaFreeInsert.MODE_STACK_REGION);
+        RunResult m2 = run(source, 42, FreeInsertion.MODE_STACK_REGION);
         assertClean(m2, "7321", 0);
         assertEquals(3, m2.refinedSites);
     }
@@ -270,13 +270,13 @@ public class CpaFreeTest {
             if (arg==1) r = b ? b.n : 0;
             return r;
             """;
-        RunResult r = run(source, 1, CpaFreeInsert.MODE_HEAP_FREE);
+        RunResult r = run(source, 1, FreeInsertion.MODE_HEAP_FREE);
         assertClean(r, "7", 3);
-        assertNotNull(r.phiPredSummary);
-        assertTrue(r.phiPredSummary,
-                   r.phiPredSummary.contains("use iff (arg==1 AND"));
-        assertClean(run(source, 0, CpaFreeInsert.MODE_HEAP_FREE), "0", 3);
-        assertClean(run(source, 42, CpaFreeInsert.MODE_HEAP_FREE), "0", 3);
-        assertClean(run(source, 1, CpaFreeInsert.MODE_STACK_REGION), "7", 0);
+        assertNotNull(r.freePredicateSummary);
+        assertTrue(r.freePredicateSummary,
+                   r.freePredicateSummary.contains("use iff (arg==1 AND"));
+        assertClean(run(source, 0, FreeInsertion.MODE_HEAP_FREE), "0", 3);
+        assertClean(run(source, 42, FreeInsertion.MODE_HEAP_FREE), "0", 3);
+        assertClean(run(source, 1, FreeInsertion.MODE_STACK_REGION), "7", 0);
     }
 }

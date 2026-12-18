@@ -8,6 +8,13 @@ import java.util.*;
 
 /** CPAchecker-style destructor analysis as a native chapter33 phase.
  *
+ *  Theory role: computes uses-remaining per allocation site and
+ *  classifies each site into the positive set -- stack, region,
+ *  heap+free, or a named exit (RETAINED / UNSUPPORTED).  The
+ *  frontier it reports is the first point of non-use: the edges
+ *  where uses-remaining reaches zero on every continuation.
+ *  Decides only; FreeInsertion places the frees.
+ *
  *  Reimplements, in Java, the core of the Python prototypes
  *  {@code alias_cpa.py} and {@code stack_region.py} (Stroscot repo,
  *  docs/knowledge/prototype/), operating directly on the Sea of Nodes
@@ -78,9 +85,9 @@ import java.util.*;
  *  rewrite the graph.  Recency (MR vs OLD) is approximated by
  *  "loop site" + "uses outside the loop".
  */
-public final class CpaFree {
+public final class FirstNonUseAnalysis {
 
-    public static final class Decision {
+    public static final class SiteDecision {
         public final Node site;          // the NewNode
         public final String type, kind, region, reason;
         public final List<String> frontier; // "fromNid->toNid" CFG edges
@@ -88,11 +95,11 @@ public final class CpaFree {
          *  GUARDED may-use goes true -&gt; false. Subset of
          *  {@link #frontier} in the common case; edges pruned here are
          *  ones whose only remaining uses sit behind a branch outcome
-         *  that already failed on the path to the edge. Set by decide()
-         *  after decideOne() returns. */
-        public List<String> guardedFrontier = List.of();
+         *  that already failed on the path to the edge. Set by classifySites()
+         *  after classifySiteStrategy() returns. */
+        public List<String> frontierUnderGuards = List.of();
         public final int uses;
-        public Decision(Node site, String type, String kind, String region,
+        public SiteDecision(Node site, String type, String kind, String region,
                         String reason, List<String> frontier, int uses) {
             this.site=site; this.type=type; this.kind=kind; this.region=region;
             this.reason=reason; this.frontier=frontier; this.uses=uses;
@@ -119,7 +126,7 @@ public final class CpaFree {
         static int inLoopCalls, siteInLoopCalls;
         static int mayIters;                  // may-use fixpoint passes
         static int guardedIters, guardedPrunedEdges, guardedExtraEdges; // guarded may-use fixpoint passes, frontier edges pruned vs plain, guarded edges not in plain (tripwire: must be 0)
-        static int decideScans;               // decideOne/escapeReason full _all scans
+        static int decideScans;               // classifySiteStrategy/escapeReason full _all scans
         static boolean on() { return System.getenv("CPA_STATS")!=null; }
         static void print() {
             if( !on() ) return;
@@ -138,22 +145,22 @@ public final class CpaFree {
     }
 
     // Results of the last analyze(), for the insertion pass and its checker.
-    private List<Decision> _decisions;
+    private List<SiteDecision> _decisions;
     private Map<CFGNode,Set<PointsTo.Site>> _may;
-    /** Statement-level positions + predicate-guarded may-use (CpaStmt). */
-    private CpaStmt _stmt;
+    /** Statement-level positions + predicate-guarded may-use (GuardedUsesRemaining). */
+    private GuardedUsesRemaining _guardedUses;
     private Map<CFGNode,Set<PointsTo.Site>> _guardedMay;
 
     /** Run the analysis and keep it, so the insertion pass can reuse the may-use map. */
-    public static CpaFree analyze(CodeGen code) {
-        CpaFree c = new CpaFree(code);
+    public static FirstNonUseAnalysis analyze(CodeGen code) {
+        FirstNonUseAnalysis c = new FirstNonUseAnalysis(code);
         c.analyze();
         return c;
     }
     /** Decisions from the last analyze(). */
-    public List<Decision> decisions() { return _decisions; }
+    public List<SiteDecision> decisions() { return _decisions; }
     /** May-use map from the last analyze(): CFG node -> sites that may still be used from there. */
-    public Map<CFGNode,Set<PointsTo.Site>> mayUse() { return _may; }
+    public Map<CFGNode,Set<PointsTo.Site>> usesMayRemainByBlock() { return _may; }
     /** Field-flow-filtered uses from the last analyze(): site -> CFG nodes where it may be used. */
     public Map<PointsTo.Site,Set<CFGNode>> uses() { return _uses; }
     /** Use NODES from the last analyze(): site -> data nodes that use it
@@ -161,9 +168,9 @@ public final class CpaFree {
      *  computed from these. */
     public Map<PointsTo.Site,Set<Node>> useNodes() { return _useNodes; }
     /** Statement-level helper (positions, mem-after, guarded may-use). */
-    public CpaStmt stmt() { return _stmt; }
+    public GuardedUsesRemaining guardedUsesRemaining() { return _guardedUses; }
     /** Guarded may-use map: CFG node -> sites with a satisfiable guard there. */
-    public Map<CFGNode,Set<PointsTo.Site>> guardedMayUse() { return _guardedMay; }
+    public Map<CFGNode,Set<PointsTo.Site>> usesMayRemainUnderGuardsByBlock() { return _guardedMay; }
 
     // All nodes, CFG nodes, CFG successors/predecessors
     private final List<Node> _all = new ArrayList<>();
@@ -195,14 +202,14 @@ public final class CpaFree {
     private final Map<PointsTo.Site,Set<Node>> _useNodes = new IdentityHashMap<>();
     private final Map<PointsTo.Site,Integer> _useCount = new IdentityHashMap<>();
 
-    private CpaFree(CodeGen code) { _code=code; _pts=code._allocation._pointsTo; }
+    private FirstNonUseAnalysis(CodeGen code) { _code=code; _pts=code._allocation._pointsTo; }
 
-    public static List<Decision> run(CodeGen code) {
-        return new CpaFree(code).analyze();
+    public static List<SiteDecision> run(CodeGen code) {
+        return new FirstNonUseAnalysis(code).analyze();
     }
 
     // ---------------------------------------------------------------
-    private List<Decision> analyze() {
+    private List<SiteDecision> analyze() {
         long t0 = System.currentTimeMillis();
         collect();
         Stats.tCollect = System.currentTimeMillis()-t0; Stats.nAll = _all.size(); Stats.nCfg = _cfg.size();
@@ -214,16 +221,16 @@ public final class CpaFree {
         fieldFlow();
         Stats.tFieldFlow = System.currentTimeMillis()-t0;
         t0 = System.currentTimeMillis();
-        computeUses();
+        computeUsesRemaining();
         Stats.tUses = System.currentTimeMillis()-t0;
         t0 = System.currentTimeMillis();
-        _stmt = new CpaStmt(_all, _cfg, _succ, _pred, _useNodes, _uses, this::cfgOf, this::inLoop);
-        _stmt.guardedMay(); // force the guarded fixpoint now (timed here)
+        _guardedUses = new GuardedUsesRemaining(_all, _cfg, _succ, _pred, _useNodes, _uses, this::cfgOf, this::inLoop);
+        _guardedUses.guardedMay(); // force the guarded fixpoint now (timed here)
         _guardedMay = new IdentityHashMap<>();
-        for( CFGNode c : _cfg ) _guardedMay.put(c, _stmt.guardedMayAt(c));
+        for( CFGNode c : _cfg ) _guardedMay.put(c, _guardedUses.usesMayRemainUnderGuards(c));
         Stats.tGuarded = System.currentTimeMillis()-t0;
         t0 = System.currentTimeMillis();
-        _decisions = decide();
+        _decisions = classifySites();
         Stats.tDecide = System.currentTimeMillis()-t0;
         Stats.print();
         return _decisions;
@@ -439,7 +446,7 @@ public final class CpaFree {
         _useCount.merge(s, 1, Integer::sum);
     }
 
-    private void computeUses() {
+    private void computeUsesRemaining() {
         // Direct uses from PointsTo points-to (SSA locals are
         // flow-sensitive by construction), plus field loads filtered
         // through the flow-sensitive field state.
@@ -536,7 +543,7 @@ public final class CpaFree {
     }
 
     // ---------------------------------------------------------------
-    private List<Decision> decide() {
+    private List<SiteDecision> classifySites() {
         // May-use: backward fixpoint over the CFG.
         Map<CFGNode,Set<PointsTo.Site>> may = new IdentityHashMap<>();
         for( CFGNode c : _cfg ) may.put(c, new HashSet<>());
@@ -552,7 +559,7 @@ public final class CpaFree {
         }
         _may = may;
 
-        List<Decision> out = new ArrayList<>();
+        List<SiteDecision> out = new ArrayList<>();
         for( PointsTo.Site site : _pts._sites.values() ) {
             if( !(site._node instanceof NewNode nnn) ) continue;
             // Skip the retained constructor body: the executed allocation
@@ -583,14 +590,14 @@ public final class CpaFree {
                 if( _succ.get(c).isEmpty() ) frontier.add(c._nid + "->end");
             }
             int uses = _useCount.getOrDefault(site, 0);
-            Decision dd = decideOne(site, nnn, type, frontier, uses, may);
+            SiteDecision dd = classifySiteStrategy(site, nnn, type, frontier, uses, may);
             // Predicate-guarded frontier, from the statement-level
             // analysis: same edges minus ones whose only remaining uses
             // sit behind a failed branch outcome. Kind/reason/uses are
             // untouched -- only the frontier (the placement input) moves.
-            dd.guardedFrontier = _stmt.guardedFrontier(site);
+            dd.frontierUnderGuards = _guardedUses.frontierUnderGuards(site);
             Set<String> plain = new HashSet<>(frontier);
-            Set<String> guarded = new HashSet<>(dd.guardedFrontier);
+            Set<String> guarded = new HashSet<>(dd.frontierUnderGuards);
             for( String e : plain ) if( !guarded.contains(e) ) Stats.guardedPrunedEdges++;
             for( String e : guarded ) if( !plain.contains(e) ) Stats.guardedExtraEdges++;
             out.add(dd);
@@ -764,7 +771,7 @@ public final class CpaFree {
         return funs.size()==1 ? funs.iterator().next() : null;
     }
 
-    private Decision decideOne(PointsTo.Site site, NewNode nnn, String type,
+    private SiteDecision classifySiteStrategy(PointsTo.Site site, NewNode nnn, String type,
                                List<String> frontier, int uses,
                                Map<CFGNode,Set<PointsTo.Site>> may) {
         // 1. Explicit user .del() on this site?
@@ -774,7 +781,7 @@ public final class CpaFree {
             for( int i=0; i<call.nIns(); i++ ) {
                 PointsTo.Points p = _pts.getPts(call.in(i));
                 if( p!=null && p._sites.contains(site) )
-                    return new Decision(nnn, type, "FREE_AT_DEL", null,
+                    return new SiteDecision(nnn, type, "FREE_AT_DEL", null,
                         "explicit user .del() on this array; runtime recycling not implemented in Simple",
                         frontier, uses);
             }
@@ -784,11 +791,11 @@ public final class CpaFree {
         // unsound speculation retention forbids.
         String retained = _retained.get(nnn);
         if( retained!=null )
-            return new Decision(nnn, type, "RETAINED", null, retained, frontier, uses);
+            return new SiteDecision(nnn, type, "RETAINED", null, retained, frontier, uses);
         // 3. Escape?
         String esc = escapeReason(site);
         if( esc!=null )
-            return new Decision(nnn, type, "HEAP", null,
+            return new SiteDecision(nnn, type, "HEAP", null,
                 "escapes (" + esc + "); lifetime outlives the frame, keep heap + free at frontier",
                 frontier, uses);
         // 4. Returned from a factory function?
@@ -799,7 +806,7 @@ public final class CpaFree {
             if( f==null || f.in(1) instanceof StartNode ) continue;
             PointsTo.Points p = _pts.getPts(ret.expr());
             if( p!=null && p._sites.contains(site) )
-                return new Decision(nnn, type, "CALLER_REGION", "caller",
+                return new SiteDecision(nnn, type, "CALLER_REGION", "caller",
                     "returned from factory " + f._name + "; allocate in the caller's region (hole passed down)",
                     frontier, uses);
         }
@@ -811,27 +818,27 @@ public final class CpaFree {
         // frame region (all objects share it, reclaimed after last use).
         if( loop ) {
             if( ary )
-                return new Decision(nnn, type, "OPEN_TIP", "frame",
+                return new SiteDecision(nnn, type, "OPEN_TIP", "frame",
                     "growing array in a loop; grow at the open stack tip, reclaim at frame end",
                     frontier, uses);
             boolean oldUsedAfter = false;
             for( CFGNode c : _uses.getOrDefault(site, Set.of()) )
                 if( !inLoop(c) ) { oldUsedAfter = true; break; }
             if( !oldUsedAfter )
-                return new Decision(nnn, type, "ITERATION_REGION", "iteration",
+                return new SiteDecision(nnn, type, "ITERATION_REGION", "iteration",
                     "loop site; each iteration's object dies in its iteration (recency: old objects freeable)",
                     frontier, uses);
-            return new Decision(nnn, type, "FRAME_REGION", "frame",
+            return new SiteDecision(nnn, type, "FRAME_REGION", "frame",
                 "loop site accumulating objects (e.g. a list) used after the loop; one frame region, reclaimed after the last use",
                 frontier, uses);
         }
         // 7. Fixed size -> frame slot.
         if( nnn.size() instanceof ConstantNode )
-            return new Decision(nnn, type, "FIXED_SLOT", "frame",
+            return new SiteDecision(nnn, type, "FIXED_SLOT", "frame",
                 "known size, single object, dies in its frame; stack slot, no malloc/free",
                 frontier, uses);
         // 8. Cannot prove.
-        return new Decision(nnn, type, "UNSUPPORTED", null,
+        return new SiteDecision(nnn, type, "UNSUPPORTED", null,
             "cannot prove a lifetime (dynamic size, no loop, no factory return); error if too complex",
             frontier, uses);
     }
@@ -872,7 +879,7 @@ public final class CpaFree {
     // ---------------------------------------------------------------
     public static void main(String[] args) throws Exception {
         if( args.length < 1 ) {
-            System.err.println("usage: CpaFree <program.smp> [arg] [sysdir]");
+            System.err.println("usage: FirstNonUseAnalysis <program.smp> [arg] [sysdir]");
             System.exit(2);
         }
         String src = Files.readString(Path.of(args[0]));
@@ -886,10 +893,10 @@ public final class CpaFree {
         }
         code.driver(CodeGen.Phase.Allocation);
         if( !code._allocation._pointsTo.verify() ) System.err.println("WARNING: PointsTo did not verify");
-        List<Decision> ds = run(code);
+        List<SiteDecision> ds = run(code);
         System.out.println("== CPA decisions for " + args[0] + " ==");
         System.out.println("site           type             decision         region       uses frontier | reason");
-        for( Decision d : ds ) System.out.println(d);
+        for( SiteDecision d : ds ) System.out.println(d);
         if( ds.isEmpty() ) System.out.println("(no NewNode allocation sites)");
         // Runtime check: drive to TypeCheck and interpret.
         try {

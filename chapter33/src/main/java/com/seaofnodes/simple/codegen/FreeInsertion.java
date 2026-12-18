@@ -6,7 +6,13 @@ import com.seaofnodes.simple.type.*;
 import java.nio.file.*;
 import java.util.*;
 
-/** Free insertion on top of the CpaFree analysis, with Allan's totality
+/** Free insertion on top of the FirstNonUseAnalysis analysis, with Allan's totality
+ *
+ *  Theory role: places the zero-&gt;freed transition.  Each frontier
+ *  edge is classified -- static free, split the zero state,
+ *  residualize a runtime check, wait, or named exit -- and the
+ *  CEGAR loop (refineStatesUntilFrontierExact) splits abstract
+ *  states until the frontier is exact or no split applies.
  *  invariant: EVERY allocation is eventually freed -- no path may leak.
  *
  *  <h2>Modes (a refinement, not two passes)</h2>
@@ -19,7 +25,7 @@ import java.util.*;
  *      is never used. No stack/region allocation in this mode. This mode
  *      is the correctness baseline.</li>
  *  <li><b>Mode 2 (MODE_STACK_REGION): the optimizing pass, a REFINEMENT
- *      of mode 1.</b> It USES the mode-1 free analysis to decide stack /
+ *      of mode 1.</b> It USES the mode-1 free analysis to classifySites stack /
  *      region allocation: a site is eligible for a fixed frame slot /
  *      caller region / frame region / iteration region / open tip ONLY if
  *      the mode-1 analysis already placed a free for it (a frontier in
@@ -48,7 +54,7 @@ import java.util.*;
  *  than passing on a speculative free. No path may reach Stop/Return with a
  *  heap object still live and unfreed. The checker also verifies no
  *  FreeNode occurs before the last may-use (the frontier property, read
- *  back off CpaFree's may-use map) and no object is freed twice on any
+ *  back off FirstNonUseAnalysis's may-use map) and no object is freed twice on any
  *  path (per-instance: a second free is only legal after a fresh
  *  allocation of the same site, e.g. the next loop iteration).
  *
@@ -61,10 +67,10 @@ import java.util.*;
  *  after the call returns. Array .del() sites are left alone (the user
  *  call owns them). Note: try2 has no array .del() at all --
  *  Intrinsic.arrayDelete was removed with the old deletion machinery --
- *  so the FREE_AT_DEL branch in CpaFree is currently unreachable here;
+ *  so the FREE_AT_DEL branch in FirstNonUseAnalysis is currently unreachable here;
  *  it is retained in case .del() returns.
  */
-public final class CpaFreeInsert {
+public final class FreeInsertion {
 
     public static final int MODE_HEAP_FREE = 1;
     public static final int MODE_STACK_REGION = 2;
@@ -72,8 +78,8 @@ public final class CpaFreeInsert {
     // ---- result records ---------------------------------------------
 
     /** One attempted insertion (or refinement / skip) for one site. */
-    public static final class InsertedFree {
-        public final CpaFree.Decision decision;
+    public static final class FreePlacement {
+        public final FirstNonUseAnalysis.SiteDecision decision;
         public final FreeNode free;       // non-null iff status == INSERTED
         public final Node ptr;            // the pointer value freed (null unless INSERTED)
         public final String edge;         // "from->to", "from->end", "fallback"
@@ -85,13 +91,13 @@ public final class CpaFreeInsert {
          *  not the most-recent instance. The totality checker exempts
          *  it from the per-object FREE-BEFORE-USE / DOUBLE-FREE rules,
          *  which are stated per abstract site, not per instance. */
-        public boolean oldInstance;
+        public boolean abandonmentOldInstance;
         /** Statement-level fallback: the last-use statement this free
          *  sits after (at the end of that statement's block). Null for
          *  edge frees. The totality checker's rule (2b) audits it
-         *  against the pre-insertion CpaStmt order. */
+         *  against the pre-insertion GuardedUsesRemaining order. */
         public Node afterStmt;
-        InsertedFree(CpaFree.Decision d, FreeNode f, Node p, String e, String s, String detail, CFGNode after) {
+        FreePlacement(FirstNonUseAnalysis.SiteDecision d, FreeNode f, Node p, String e, String s, String detail, CFGNode after) {
             decision=d; free=f; ptr=p; edge=e; status=s; this.detail=detail; afterBlock=after;
         }
         @Override public String toString() {
@@ -101,21 +107,21 @@ public final class CpaFreeInsert {
     }
 
     /** Per-site outcome for one run. */
-    public static final class SiteRecord {
-        public final CpaFree.Decision decision;
+    public static final class SiteOutcome {
+        public final FirstNonUseAnalysis.SiteDecision decision;
         public final PointsTo.Site site;
-        public final List<InsertedFree> frees = new ArrayList<>();
+        public final List<FreePlacement> frees = new ArrayList<>();
         public String status;             // INSERTED | REFINED | UNSUPPORTED | RETAINED | FREE_AT_DEL | SKIPPED | LEAK
         public List<CFGNode> reclamation; // mode-2 boundary blocks (null unless REFINED)
         public String reclamationNote;
         public boolean factoryReturned;   // site is returned from a non-main function
         public final List<Node> callResultValues = new ArrayList<>(); // per-value frees (factory case)
         public final List<Node> transferredValues = new ArrayList<>(); // call-result values that escape via Return (checker-verified)
-        SiteRecord(CpaFree.Decision d, PointsTo.Site s) { decision=d; site=s; }
+        SiteOutcome(FirstNonUseAnalysis.SiteDecision d, PointsTo.Site s) { decision=d; site=s; }
     }
 
     /** Totality verdicts, per site and overall. */
-    public static final class TotalityResult {
+    public static final class TotalityVerdict {
         public boolean ok = true;
         public final List<String> failures = new ArrayList<>();
         public final Map<String,String> perSite = new LinkedHashMap<>();
@@ -128,9 +134,9 @@ public final class CpaFreeInsert {
     /** Everything one mode run produced. */
     public static final class RunResult {
         public final int mode;
-        public final List<CpaFree.Decision> decisions;
-        public final List<SiteRecord> sites;
-        public final TotalityResult totality;
+        public final List<FirstNonUseAnalysis.SiteDecision> decisions;
+        public final List<SiteOutcome> sites;
+        public final TotalityVerdict totality;
         public Object evalResult;
         public String evalError;
         public int freeCount, heapSites, refinedSites, unsupportedSites, skippedSites, transferredSites, retainedSites;
@@ -138,53 +144,53 @@ public final class CpaFreeInsert {
          *  and which loop iteration produced this result (0 = baseline). */
         public List<Counterexample> counterexamples = List.of();
         public int cegarIteration;
-        /** Edge-CEGAR: the ambiguity enumeration for this run
+        /** Edge-CEGAR: the frontierClassification enumeration for this run
          *  (per-(site, frontier edge) classification; see
-         *  CpaEdgeAmbiguity). Null only if detection did not run. */
-        public CpaEdgeAmbiguity.AmbiguityReport ambiguity;
+         *  FrontierClassification). Null only if detection did not run. */
+        public FrontierClassification.FrontierClassificationReport frontierClassification;
         /** Edge-CEGAR If-mem: case-4 edge mems supplied by the
          *  predecessor walk this run (how many no-mem edges the
          *  walk unblocked at the mem-lookup level; placeable() may
          *  still refuse some). */
         public int memWalkUnblocked;
-        /** Edge-CEGAR phiJoin: per-run plan accounting (keys seen,
-         *  applied, rejected by reason); null when no phiJoin key
+        /** Edge-CEGAR phiJoinSites: per-run plan accounting (keys seen,
+         *  applied, rejected by reason); null when no phiJoinSites key
          *  was active this run. */
-        public String phiJoinSummary;
-        /** Phi-predicate discovery (CEGAR phiPred): per-site
+        public String phiJoinPlanSummary;
+        /** Phi-predicate discovery (CEGAR freePredicateSites): per-site
          *  predicates found this run, keyed by site nid (see
-         *  CpaPhiPred). Discovery is informational for sites that
+         *  FreePredicateSynthesis). Discovery is informational for sites that
          *  need no refinement -- the predicate is printed -- and
-         *  becomes a refinement key (Refinements.phiPred) only when
-         *  a skipped frontier edge classifies NOT_USE under it.
+         *  becomes a refinement key (StateSplits.freePredicateSites) only when
+         *  a skipped frontier edge classifies ZERO_USES_REMAIN under it.
          *  Null when no predicate was discovered this run. */
-        public Map<Integer,CpaPhiPred.PhiPredicate> phiPredicates;
-        public String phiPredSummary;
+        public Map<Integer,FreePredicateSynthesis.FreePredicate> freePredicates;
+        public String freePredicateSummary;
         /** Phi-predicate refinement candidates this run: site nids
          *  with a discovered predicate AND a SKIPPED frontier edge
-         *  classifying NOT_USE under it (see
-         *  discoverPhiPredicates). selectPhiPred turns these into
-         *  Refinements.phiPred keys. */
-        public Set<Integer> phiPredCandidates = Set.of();
+         *  classifying ZERO_USES_REMAIN under it (see
+         *  synthesizeFreePredicates). selectFreePredicateSplits turns these into
+         *  StateSplits.freePredicateSites keys. */
+        public Set<Integer> freePredicateCandidates = Set.of();
         /** The CodeGen this result was computed on (the transformed
          *  graph), so the driver can TypeCheck/Eval2 the refined graph. */
         public CodeGen code;
         /** Graph output (driver `graph` flag only; null otherwise):
          *  detached Sea-of-Nodes snapshots from before analysis/
-         *  insertion and after insertAll, for DOT rendering. On a
+         *  insertion and after insertFreesAtFrontier, for DOT rendering. On a
          *  CEGAR run these are the FINAL iteration's captures. */
-        public CpaGraphDot.Capture graphBefore, graphAfter;
+        public BeforeAfterGraph.Capture graphBefore, graphAfter;
         /** C-listing output (driver `c` flag only; null otherwise):
          *  rendered pseudo-C from before analysis/insertion and
-         *  after insertAll. On a CEGAR run these are the FINAL
+         *  after insertFreesAtFrontier. On a CEGAR run these are the FINAL
          *  iteration's captures. */
-        public CpaCListing.Capture cBefore, cAfter;
-        /** Refinements active on the final iteration (CEGAR acc;
+        public BeforeAfterCListing.Capture cBefore, cAfter;
+        /** StateSplits active on the final iteration (CEGAR acc;
          *  empty for nocegar). Lets the C-listing fallback re-run
          *  insertion on a fresh CodeGen if scheduling the
          *  transformed graph fails. */
-        public Refinements refs = new Refinements();
-        /** Scheduled-order check verdict (CpaSchedCheck), filled by
+        public StateSplits splits = new StateSplits();
+        /** Scheduled-order check verdict (ScheduledOrderCheck), filled by
          *  the driver after Eval2 on the final graph: violation
          *  texts, empty when clean. Null when scheduling the
          *  transformed graph failed (schedCheckNote says why) --
@@ -192,9 +198,9 @@ public final class CpaFreeInsert {
         public List<String> schedViolations;
         public String schedCheckNote;
         /** Site -> recorded use nodes, for the scheduled-order
-         *  check (CpaFree.useNodes at insertion time). */
+         *  check (FirstNonUseAnalysis.useNodes at insertion time). */
         public Map<PointsTo.Site,Set<Node>> useNodes = Map.of();
-        RunResult(int mode, List<CpaFree.Decision> ds, List<SiteRecord> ss, TotalityResult t) {
+        RunResult(int mode, List<FirstNonUseAnalysis.SiteDecision> ds, List<SiteOutcome> ss, TotalityVerdict t) {
             this.mode=mode; decisions=ds; sites=ss; totality=t;
         }
     }
@@ -203,7 +209,7 @@ public final class CpaFreeInsert {
     //
     // Counterexample-guided abstraction refinement, targeted at the
     // failure classes the fixed-abstraction pass produces. The loop
-    // lives in the driver (runCegar): run the pass, collect the
+    // lives in the driver (refineStatesUntilFrontierExact): run the pass, collect the
     // failures as counterexamples, apply a TARGETED refinement for
     // each failure class, re-run from scratch (fresh CodeGen each
     // iteration, so node ids are stable and refinements keyed by nid
@@ -231,7 +237,7 @@ public final class CpaFreeInsert {
     //    after the call, threaded through the call's mem output,
     //    freeing the returned object itself or a field load of it).
     //  VALUE_CROSS_FUN (call-result values): the same widening for
-    //    frontierForValue, so a factory value whose uses escape its
+    //    firstNonUseFrontierForValue, so a factory value whose uses escape its
     //    function gets its frontier in the callers instead of the
     //    blind "free right after the call" fallback (which is only
     //    taken, once refined, when the value is used nowhere at all).
@@ -248,24 +254,24 @@ public final class CpaFreeInsert {
     //    of the loop body, freeing the loop-carried Phi value -- the
     //    previous instance). Sound only when the retaining reference
     //    fields are never loaded from the site (checked at
-    //    application time); see insertOldFree.
+    //    application time); see insertAbandonmentFreeOldInstance.
     //  PHI_PRED (sites): a Phi at a join makes the may-use
     //    ambiguous -- the object is used under guard X on one side
     //    and guard Y on the other, so at the join the analysis
     //    cannot tell whether it is the last use (Allan's example).
-    //    Refinement: discover the use predicate (the disjunction of
+    //    Refinement: synthesizeFreePredicate the use predicate (the disjunction of
     //    the branch guards under which a use is reachable from the
-    //    join; see CpaPhiPred), print it, and split the frontier
+    //    join; see FreePredicateSynthesis), print it, and split the frontier
     //    edges into USE (free after the last use downstream) vs
-    //    NOT_USE (free at the split point, with its mem supplied by
+    //    ZERO_USES_REMAIN (free at the split point, with its mem supplied by
     //    the downstream-consumer lookup, memAtEdge case 5). Selected
-    //    only when a SKIPPED frontier edge classifies NOT_USE under
+    //    only when a SKIPPED frontier edge classifies ZERO_USES_REMAIN under
     //    the predicate -- the predicate must say no use can happen
     //    through that edge. The mem lookup itself is gated on the
     //    key; the predicate discovery is informational and runs
     //    every iteration.
     //
-    // Refinements never touch CpaFree's decisions: the analysis is
+    // StateSplits never touch FirstNonUseAnalysis's decisions: the analysis is
     // re-run identically each iteration, only the insertion's
     // precision knobs change. A site whose refinement does not apply
     // (e.g. no loop Phi found, or the field guard fails) is left
@@ -279,46 +285,46 @@ public final class CpaFreeInsert {
 
     /** The precision knobs, accumulated across CEGAR iterations.
      *  Keyed by node id (stable across re-parses of the same source). */
-    public static final class Refinements {
+    public static final class StateSplits {
         /** Site nids allowed cross-function (caller) frontier edges. */
-        public final Set<Integer> crossFun = new HashSet<>();
+        public final Set<Integer> callerFrontierSites = new HashSet<>();
         /** Call-result value nids allowed cross-function frontiers. */
-        public final Set<Integer> valueCrossFun = new HashSet<>();
+        public final Set<Integer> returnedValueFrontierSites = new HashSet<>();
         /** "siteNid:edgeText" edges allowed the end-of-block mem lookup. */
-        public final Set<String> memEdges = new HashSet<>();
+        public final Set<String> edgeMemorySplits = new HashSet<>();
         /** Site nids allowed the OLD-instance per-iteration free. */
-        public final Set<Integer> oldFree = new HashSet<>();
-        /** Edge-CEGAR phiJoin: "siteNid:edgeText" arm edges refined to
+        public final Set<Integer> abandonmentOldInstanceSites = new HashSet<>();
+        /** Edge-CEGAR phiJoinSites: "siteNid:edgeText" arm edges refined to
          *  a free of the join Phi at the join's exit frontier edge
-         *  (see applyPhiJoin). */
-        public final Set<String> phiJoin = new HashSet<>();
-        /** Phi-predicate (CEGAR phiPred): site nids whose frontier
+         *  (see placeFreeAtPhiJoin). */
+        public final Set<String> phiJoinSites = new HashSet<>();
+        /** Phi-predicate (CEGAR freePredicateSites): site nids whose frontier
          *  edges may use the downstream-consumer mem lookup
          *  (memAtEdge case 5). Selected only when predicate discovery
-         *  (see CpaPhiPred) found a non-trivial use condition for the
+         *  (see FreePredicateSynthesis) found a non-trivial use condition for the
          *  site's join Phi AND at least one of the site's skipped
-         *  frontier edges classifies NOT_USE under it -- i.e. the
+         *  frontier edges classifies ZERO_USES_REMAIN under it -- i.e. the
          *  predicate says no use can happen through that edge, so the
          *  free belongs at the split point. */
-        public final Set<Integer> phiPred = new HashSet<>();
+        public final Set<Integer> freePredicateSites = new HashSet<>();
         public boolean isEmpty() {
-            return crossFun.isEmpty() && valueCrossFun.isEmpty()
-                && memEdges.isEmpty() && oldFree.isEmpty() && phiJoin.isEmpty() && phiPred.isEmpty();
+            return callerFrontierSites.isEmpty() && returnedValueFrontierSites.isEmpty()
+                && edgeMemorySplits.isEmpty() && abandonmentOldInstanceSites.isEmpty() && phiJoinSites.isEmpty() && freePredicateSites.isEmpty();
         }
         /** Add all of `o`; true iff anything new was added. */
-        public boolean addAll(Refinements o) {
+        public boolean addAll(StateSplits o) {
             boolean fresh = false;
-            fresh |= crossFun.addAll(o.crossFun);
-            fresh |= valueCrossFun.addAll(o.valueCrossFun);
-            fresh |= memEdges.addAll(o.memEdges);
-            fresh |= oldFree.addAll(o.oldFree);
-            fresh |= phiJoin.addAll(o.phiJoin);
-            fresh |= phiPred.addAll(o.phiPred);
+            fresh |= callerFrontierSites.addAll(o.callerFrontierSites);
+            fresh |= returnedValueFrontierSites.addAll(o.returnedValueFrontierSites);
+            fresh |= edgeMemorySplits.addAll(o.edgeMemorySplits);
+            fresh |= abandonmentOldInstanceSites.addAll(o.abandonmentOldInstanceSites);
+            fresh |= phiJoinSites.addAll(o.phiJoinSites);
+            fresh |= freePredicateSites.addAll(o.freePredicateSites);
             return fresh;
         }
         @Override public String toString() {
-            return "crossFun=" + crossFun + " valueCrossFun=" + valueCrossFun
-                + " memEdges=" + memEdges + " oldFree=" + oldFree + " phiJoin=" + phiJoin + " phiPred=" + phiPred;
+            return "crossFun=" + callerFrontierSites + " valueCrossFun=" + returnedValueFrontierSites
+                + " memEdges=" + edgeMemorySplits + " oldFree=" + abandonmentOldInstanceSites + " phiJoin=" + phiJoinSites + " phiPred=" + freePredicateSites;
         }
     }
 
@@ -340,14 +346,14 @@ public final class CpaFreeInsert {
 
     // ---- engine ------------------------------------------------------
 
-    /** One frontier edge, parsed from a Decision's "from->to" / "from->end" string. */
+    /** One frontier edge, parsed from a SiteDecision's "from->to" / "from->end" string. */
     private record Edge(CFGNode from, CFGNode to, String text) {}
 
     private final CodeGen _code;
-    private final CpaFree _cpa;
+    private final FirstNonUseAnalysis _analysis;
     private final int _mode;
     /** CEGAR precision knobs active for this run (empty = baseline). */
-    private final Refinements _refs;
+    private final StateSplits _splits;
     /** Direct callers per function (via Return->CallEnd edges in _succ),
      *  and its transitive closure. Built in run() after buildCFG(). */
     private final Map<FunNode,Set<FunNode>> _callers = new IdentityHashMap<>();
@@ -357,7 +363,7 @@ public final class CpaFreeInsert {
     private final Map<Integer,Node> _byNid = new HashMap<>();
     private final Map<CFGNode,List<CFGNode>> _succ = new IdentityHashMap<>();
     private final Map<CFGNode,List<CFGNode>> _pred = new IdentityHashMap<>();
-    private final List<SiteRecord> _sites = new ArrayList<>();
+    private final List<SiteOutcome> _sites = new ArrayList<>();
 
     // Block -> (site -> first pointer operand of a use of that site in
     // the block), built once up front. The naive useOperandInBlock
@@ -389,30 +395,30 @@ public final class CpaFreeInsert {
         }
     }
 
-    private CpaFreeInsert(CodeGen code, int mode, Refinements refs) {
-        _code = code; _mode = mode; _refs = refs;
-        _cpa = CpaFree.analyze(code);
+    private FreeInsertion(CodeGen code, int mode, StateSplits splits) {
+        _code = code; _mode = mode; _splits = splits;
+        _analysis = FirstNonUseAnalysis.analyze(code);
     }
 
     /** Run one mode end to end (analysis + insertion + totality check) on
      *  a graph already driven to PointsTo. Does not drive further. */
     public static RunResult run(CodeGen code, int mode) {
-        return run(code, mode, new Refinements());
+        return run(code, mode, new StateSplits());
     }
 
     /** Same, with CEGAR refinements active. */
-    public static RunResult run(CodeGen code, int mode, Refinements refs) {
-        return run(code, mode, refs, false);
+    public static RunResult run(CodeGen code, int mode, StateSplits splits) {
+        return run(code, mode, splits, false);
     }
 
     /** Same, optionally capturing before/after graph snapshots for
      *  DOT output (driver `graph` flag). Capture is read-only and
      *  must not change any decision or count. */
-    public static RunResult run(CodeGen code, int mode, Refinements refs, boolean graph) {
-        CpaGraphDot.Capture graphBefore = graph
-            ? CpaGraphDot.capture(code, "before free insertion (mode " + mode + ")") : null;
+    public static RunResult run(CodeGen code, int mode, StateSplits splits, boolean graph) {
+        BeforeAfterGraph.Capture graphBefore = graph
+            ? BeforeAfterGraph.capture(code, "before free insertion (mode " + mode + ")") : null;
         long t0 = System.currentTimeMillis();
-        CpaFreeInsert e = new CpaFreeInsert(code, mode, refs);
+        FreeInsertion e = new FreeInsertion(code, mode, splits);
         long tAnalyze = System.currentTimeMillis()-t0;
         t0 = System.currentTimeMillis();
         e.collect();
@@ -422,38 +428,38 @@ public final class CpaFreeInsert {
         e.buildBlockUseIndex();
         long tCollect = System.currentTimeMillis()-t0;
         t0 = System.currentTimeMillis();
-        e.insertAll();
-        e.threadFreeMem();
-        CpaGraphDot.Capture graphAfter = graph
-            ? CpaGraphDot.capture(code, "after free insertion (mode " + mode + ")") : null;
+        e.insertFreesAtFrontier();
+        e.threadMemoryThroughFree();
+        BeforeAfterGraph.Capture graphAfter = graph
+            ? BeforeAfterGraph.capture(code, "after free insertion (mode " + mode + ")") : null;
         long tInsert = System.currentTimeMillis()-t0;
-        if( CpaFree.Stats.on() )
+        if( FirstNonUseAnalysis.Stats.on() )
             System.err.println("INSERT_STATS mode=" + mode + " ms analyze=" + tAnalyze
                 + " collect=" + tCollect + " insertAll=" + tInsert + " " + Stats.summary());
         // Edge-CEGAR detection runs on the pre-checkpoint state:
-        // checkTotality() rebuilds _all/_cfg/_byNid, so the detector's
+        // checkEveryAllocationFreed() rebuilds _all/_cfg/_byNid, so the detector's
         // node table and _succ/_pred views must be read before it.
-        CpaEdgeAmbiguity.AmbiguityReport ambiguity = e.detectAmbiguity();
+        FrontierClassification.FrontierClassificationReport frontierClassification = e.classifyFrontierEdges();
         // Phi-predicate discovery runs in the same window, for the
         // same reason.
-        Map<Integer,CpaPhiPred.PhiPredicate> phiPreds = e.discoverPhiPredicates();
+        Map<Integer,FreePredicateSynthesis.FreePredicate> phiPreds = e.synthesizeFreePredicates();
         t0 = System.currentTimeMillis();
-        TotalityResult t = e.checkTotality();
+        TotalityVerdict t = e.checkEveryAllocationFreed();
         long tCheck = System.currentTimeMillis()-t0;
-        if( CpaFree.Stats.on() )
+        if( FirstNonUseAnalysis.Stats.on() )
             System.err.println("INSERT_STATS mode=" + mode + " ms checkTotality=" + tCheck + " " + Stats.summary());
-        RunResult r = new RunResult(mode, e._cpa.decisions(), e._sites, t);
-        r.useNodes = e._cpa.useNodes();
+        RunResult r = new RunResult(mode, e._analysis.decisions(), e._sites, t);
+        r.useNodes = e._analysis.useNodes();
         r.graphBefore = graphBefore;
         r.graphAfter = graphAfter;
-        r.ambiguity = ambiguity;
+        r.frontierClassification = frontierClassification;
         r.memWalkUnblocked = e._memWalkUnblocked;
-        r.phiJoinSummary = e.phiJoinSummary();
-        r.phiPredicates = phiPreds;
-        r.phiPredSummary = e.phiPredSummary(phiPreds);
-        r.phiPredCandidates = Set.copyOf(e._phiPredCandidates);
+        r.phiJoinPlanSummary = e.phiJoinPlanSummary();
+        r.freePredicates = phiPreds;
+        r.freePredicateSummary = e.freePredicateSummary(phiPreds);
+        r.freePredicateCandidates = Set.copyOf(e._phiPredCandidates);
         r.freeCount = e.countFrees();
-        for( SiteRecord s : e._sites ) {
+        for( SiteOutcome s : e._sites ) {
             switch( s.status ) {
             case "INSERTED" -> r.heapSites++;
             case "REFINED" -> r.refinedSites++;
@@ -466,7 +472,7 @@ public final class CpaFreeInsert {
         return r;
     }
 
-    // ---- graph walk (mirrors CpaFree.collect/buildCFG) --------------
+    // ---- graph walk (mirrors FirstNonUseAnalysis.collect/buildCFG) --------------
 
     private void collect() {
         _code._start.walk(n -> { _all.add(n); _byNid.put(n._nid, n);
@@ -551,7 +557,7 @@ public final class CpaFreeInsert {
      *  cycle (CProjNode#3859 in TicTacToe), so after insertion
      *  starts funOf must never call idom(). Hence two paths:
      *  precomputeFun() runs funOfIdom over every original block
-     *  BEFORE insertAll (idom is still safe then); after that,
+     *  BEFORE insertFreesAtFrontier (idom is still safe then); after that,
      *  funOf answers from the memo, and the fallback for nodes
      *  created by insertion walks the ctrl (in(0)) chain -- which
      *  the splice builds as a linear chain into the target
@@ -566,7 +572,7 @@ public final class CpaFreeInsert {
     private final Map<CFGNode,FunNode> _funMemo = new IdentityHashMap<>();
 
     /** Fill the memo for every original block, via idom(). Call once,
-     *  after collect(), before buildCFG()/insertAll(), while idom()
+     *  after collect(), before buildCFG()/insertFreesAtFrontier(), while idom()
      *  is still safe. The function of a node does not change under
      *  insertion, so the pre-insertion value stays correct and keeps
      *  later queries immune to an idom cycle a splice may create. */
@@ -579,7 +585,7 @@ public final class CpaFreeInsert {
         Set<CFGNode> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         while( c!=null && !(c instanceof FunNode) ) {
             if( !seen.add(c) ) {
-                if( CpaFree.Stats.on() )
+                if( FirstNonUseAnalysis.Stats.on() )
                     System.err.println("INSERT_CYCLE funOf cycle at "
                         + c.getClass().getSimpleName() + "#" + c._nid);
                 return null;
@@ -709,7 +715,7 @@ public final class CpaFreeInsert {
     // The main function is the entry FunNode reached from the program
     // Start. NOTE: do NOT test `in(1) instanceof StartNode` -- a
     // StartCUNode (the entry of every top-level function) extends
-    // StartNode, so that test matches make_noInline too. CpaFree's own
+    // StartNode, so that test matches make_noInline too. FirstNonUseAnalysis's own
     // inMainFun has this flaw; it is left as is here to avoid changing
     // its decision table, but this pass must distinguish main correctly.
     private boolean isMainFun(FunNode f) {
@@ -724,7 +730,7 @@ public final class CpaFreeInsert {
     // record (status INSERTED, same free/ptr/afterBlock) so per-site
     // coverage still sees it. Keyed by pointer value, then edge text
     // ("from->to", or "fallback@<block>" for the end-of-block fallback).
-    private final Map<Node,Map<String,InsertedFree>> _sharedFrees = new IdentityHashMap<>();
+    private final Map<Node,Map<String,FreePlacement>> _sharedFrees = new IdentityHashMap<>();
 
     // Statement-fallback gate tallies per site nid, recorded by
     // insertAfterLastUse: {in-function use blocks, gate-blocked,
@@ -733,58 +739,58 @@ public final class CpaFreeInsert {
     // loop backedge, on every use block).
     private final Map<Integer,int[]> _stmtGate = new HashMap<>();
 
-    private void insertSharedOnEdge(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                                    CpaFree.Decision d, Edge e, Node ptr) {
+    private void insertSharedOnEdge(SiteOutcome rec, PointsTo.Site site, NewNode nnn,
+                                    FirstNonUseAnalysis.SiteDecision d, Edge e, Node ptr) {
         insertSharedOnEdge(rec, site, nnn, d, e, ptr, ADV_BUDGET);
     }
 
-    private void insertSharedOnEdge(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                                    CpaFree.Decision d, Edge e, Node ptr, int advBudget) {
-        Map<String,InsertedFree> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
-        InsertedFree shared = byEdge.get(e.text());
+    private void insertSharedOnEdge(SiteOutcome rec, PointsTo.Site site, NewNode nnn,
+                                    FirstNonUseAnalysis.SiteDecision d, Edge e, Node ptr, int advBudget) {
+        Map<String,FreePlacement> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
+        FreePlacement shared = byEdge.get(e.text());
         if( shared!=null ) {
-            rec.frees.add(new InsertedFree(d, shared.free, ptr, e.text(), "INSERTED",
+            rec.frees.add(new FreePlacement(d, shared.free, ptr, e.text(), "INSERTED",
                 "shared free at edge "+e.text()+" (first inserted for this value)", shared.afterBlock));
             return;
         }
         int before = rec.frees.size();
         insertOnEdge(rec, site, nnn, d, e.from(), e.to(), e.text(), ptr, advBudget);
         if( rec.frees.size()>before ) {
-            InsertedFree added = rec.frees.get(rec.frees.size()-1);
+            FreePlacement added = rec.frees.get(rec.frees.size()-1);
             if( added.status.equals("INSERTED") ) byEdge.put(e.text(), added);
         }
     }
 
-    private void insertSharedAtBlockEnd(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                                        CpaFree.Decision d, CFGNode B, Node M, Node ptr, String label) {
+    private void insertSharedAtBlockEnd(SiteOutcome rec, PointsTo.Site site, NewNode nnn,
+                                        FirstNonUseAnalysis.SiteDecision d, CFGNode B, Node M, Node ptr, String label) {
         String key = "fallback@" + (B==null ? -1 : B._nid);
-        Map<String,InsertedFree> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
-        InsertedFree shared = byEdge.get(key);
+        Map<String,FreePlacement> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
+        FreePlacement shared = byEdge.get(key);
         if( shared!=null ) {
-            rec.frees.add(new InsertedFree(d, shared.free, ptr, label, "INSERTED",
+            rec.frees.add(new FreePlacement(d, shared.free, ptr, label, "INSERTED",
                 "shared fallback free (first inserted for this value)", shared.afterBlock));
             return;
         }
         int before = rec.frees.size();
         insertAtBlockEnd(rec, site, nnn, d, B, M, ptr, label);
         if( rec.frees.size()>before ) {
-            InsertedFree added = rec.frees.get(rec.frees.size()-1);
+            FreePlacement added = rec.frees.get(rec.frees.size()-1);
             if( added.status.equals("INSERTED") ) byEdge.put(key, added);
         }
     }
 
     // ---- insertion ----------------------------------------------------
 
-    private void insertAll() {
-        for( CpaFree.Decision d : _cpa.decisions() ) {
+    private void insertFreesAtFrontier() {
+        for( FirstNonUseAnalysis.SiteDecision d : _analysis.decisions() ) {
             if( !(d.site instanceof NewNode nnn) ) continue;
             long t0 = System.currentTimeMillis();
             PointsTo.Site site = findSite(nnn);
-            SiteRecord rec = new SiteRecord(d, site);
+            SiteOutcome rec = new SiteOutcome(d, site);
             _sites.add(rec);
             if( site==null ) { rec.status="SKIPPED"; rec.reclamationNote="no PointsTo site"; continue; }
-            insertForSite(rec, site, nnn, d);
-            if( CpaFree.Stats.on() )
+            placeFreeForSite(rec, site, nnn, d);
+            if( FirstNonUseAnalysis.Stats.on() )
                 System.err.println("INSERT_SITE new#" + nnn._nid + " " + d.kind
                     + " frontierEdges=" + d.frontier.size()
                     + " ms=" + (System.currentTimeMillis()-t0) + " " + Stats.summary());
@@ -807,7 +813,7 @@ public final class CpaFreeInsert {
      *  its Phi use-block follows the spliced Region input there.
      *  phiuse: free(b) in L252, t266=b->n in L377. Native code
      *  would be use-after-free; the totality checker cannot see it
-     *  (CpaSchedCheck now can).
+     *  (ScheduledOrderCheck now can).
      *
      *  <p>Fix: the free's mem input becomes a MemJoin aggregating
      *  M (bulk, input 1) with the alias slices of the site's uses
@@ -831,12 +837,12 @@ public final class CpaFreeInsert {
      *  Call uses are not aggregated either: a call's mem is bulk,
      *  and a frontier after the call already threads through its
      *  mem output via memAtEdge. */
-    private void threadFreeMem() {
+    private void threadMemoryThroughFree() {
         // Unique frees -> sites sharing them (shared-free dedup).
-        Map<FreeNode,List<SiteRecord>> byFree = new IdentityHashMap<>();
-        Map<FreeNode,List<InsertedFree>> recsOf = new IdentityHashMap<>();
-        for( SiteRecord rec : _sites )
-            for( InsertedFree f : rec.frees )
+        Map<FreeNode,List<SiteOutcome>> byFree = new IdentityHashMap<>();
+        Map<FreeNode,List<FreePlacement>> recsOf = new IdentityHashMap<>();
+        for( SiteOutcome rec : _sites )
+            for( FreePlacement f : rec.frees )
                 if( f.free!=null ) {
                     byFree.computeIfAbsent(f.free, k -> new ArrayList<>()).add(rec);
                     recsOf.computeIfAbsent(f.free, k -> new ArrayList<>()).add(f);
@@ -850,8 +856,8 @@ public final class CpaFreeInsert {
             // alias -> candidate slice mem values to aggregate.
             Map<Integer,List<Node>> cand = new TreeMap<>();
             Set<Node> loadSlices = Collections.newSetFromMap(new IdentityHashMap<>());
-            for( SiteRecord rec : e.getValue() ) {
-                for( Node u : _cpa.useNodes().getOrDefault(rec.site, Set.of()) ) {
+            for( SiteOutcome rec : e.getValue() ) {
+                for( Node u : _analysis.useNodes().getOrDefault(rec.site, Set.of()) ) {
                     if( !(u instanceof MemOpNode mop) || mop._alias<=1 ) continue;
                     Node slice = mop._isLoad ? mop.mem() : mop;
                     if( slice==null || slice==M ) continue;
@@ -878,7 +884,7 @@ public final class CpaFreeInsert {
             // phiuse alias 3 has two distinct constructor stores,
             // only one of them in the load slice's ancestry), then
             // deepest def block. The uncovered remainder is what
-            // CpaSchedCheck then reports.
+            // ScheduledOrderCheck then reports.
             Map<Integer,Node> slices = new TreeMap<>();
             for( var c : cand.entrySet() ) {
                 Node best = null; int bestCover = -1;
@@ -906,7 +912,7 @@ public final class CpaFreeInsert {
             for( var s : slices.entrySet() ) join.alias(s.getKey(), s.getValue());
             join.init();
             free.setDef(1, join);
-            for( InsertedFree f : recsOf.get(free) )
+            for( FreePlacement f : recsOf.get(free) )
                 f.detail += " memThreaded aliases=" + slices.keySet()
                     + " join=#" + join._nid;
         }
@@ -918,7 +924,7 @@ public final class CpaFreeInsert {
      *  (phiuse LoadNode#266: cfgOf = Start#2, actual block the
      *  True arm L252). Walk the pointer operand through
      *  Guard/Construct/ReadOnly wrappers to its control first --
-     *  the same assignment CpaCListing.blockOf makes -- and fall
+     *  the same assignment BeforeAfterCListing.blockOf makes -- and fall
      *  back to cfgOf. */
     private CFGNode useBlock(MemOpNode mop) {
         Node x = mop.ptr();
@@ -950,14 +956,14 @@ public final class CpaFreeInsert {
         return false;
     }
 
-    // ---- edge-CEGAR ambiguity detection ------------------------------
+    // ---- edge-CEGAR frontierClassification detection ------------------------------
     //
-    // Runs on a completed run (after insertAll, before checkTotality
+    // Runs on a completed run (after insertFreesAtFrontier, before checkEveryAllocationFreed
     // rebuilds the node table). For every (site, guarded-frontier
     // edge) pair it records RESOLVED (an INSERTED free exists for
     // that edge text, or the edge was refined-away by an applied
     // refinement) or AMBIGUOUS with one cause from
-    // CpaEdgeAmbiguity.Cause -- see that class for the definition and
+    // FrontierClassification.UnresolvedCause -- see that class for the definition and
     // the precedence order. Factory-returned sites are excluded: their
     // frees are per call-result value, not per site frontier edge.
     // The detector reads the pre-insertion _succ/_pred views and the
@@ -967,10 +973,10 @@ public final class CpaFreeInsert {
      *  one use block -- i.e. a use of the site is reachable after
      *  its last use statement, via a loop backedge (the LOOP_CARRIED
      *  signal)? The gate is the statement fallback's
-     *  useReachableAfterStmt check; a site with any gate-blocked
+     *  usesRemainAfterStatement check; a site with any gate-blocked
      *  block has loop-carried uses, so a block-end free would only
      *  free the last instance. */
-    private boolean isLoopCarried(SiteRecord rec) {
+    private boolean isLoopCarried(SiteOutcome rec) {
         int[] g = _stmtGate.get(((NewNode)rec.decision.site)._nid);
         return g!=null && g[1]>0;
     }
@@ -983,7 +989,7 @@ public final class CpaFreeInsert {
      *  points-to contains the site. Null when no such Phi exists.
      *  Purity is PointsTo-exact: PURE only when the Phi's points-to
      *  is exactly this site with no unknown. */
-    private CpaEdgeAmbiguity.PhiInfo joinPhiFor(Node ptr, PointsTo.Site site) {
+    private FrontierClassification.PhiInfo joinPhiFor(Node ptr, PointsTo.Site site) {
         Node phi = null;
         CFGNode join = null;
         if( ptr!=null ) {
@@ -1010,11 +1016,11 @@ public final class CpaFreeInsert {
         }
         if( phi==null ) return null;
         PointsTo.Points pp = _code._allocation._pointsTo.getPts(phi);
-        return new CpaEdgeAmbiguity.PhiInfo(phi, join,
-            CpaEdgeAmbiguity.purityOf(pp, site));
+        return new FrontierClassification.PhiInfo(phi, join,
+            FrontierClassification.purityOf(pp, site));
     }
 
-    // ---- edge-CEGAR phiJoin refinement ------------------------------
+    // ---- edge-CEGAR phiJoinSites refinement ------------------------------
     //
     // A PHI_DISAGREE arm edge (the pointer's def block is a join
     // Region that does not dominate the free block) is refined by
@@ -1060,46 +1066,46 @@ public final class CpaFreeInsert {
 
     private void phiJoinReject(String why) { _phiJoinRejected.merge(why, 1, Integer::sum); }
 
-    /** One-line per-run phiJoin accounting; null when no phiJoin key
+    /** One-line per-run phiJoinSites accounting; null when no phiJoinSites key
      *  was active and nothing was applied or rejected. */
-    private String phiJoinSummary() {
-        if( _refs.phiJoin.isEmpty() && _phiJoinApplied==0 && _phiJoinRejected.isEmpty() ) return null;
-        return "phiJoin: keys=" + _refs.phiJoin.size() + " applied=" + _phiJoinApplied
+    private String phiJoinPlanSummary() {
+        if( _splits.phiJoinSites.isEmpty() && _phiJoinApplied==0 && _phiJoinRejected.isEmpty() ) return null;
+        return "phiJoin: keys=" + _splits.phiJoinSites.size() + " applied=" + _phiJoinApplied
             + " rejected=" + _phiJoinRejected;
     }
 
-    /** Phi-predicate discovery (CEGAR phiPred; CpaPhiPred). For each
+    /** Phi-predicate discovery (CEGAR freePredicateSites; FreePredicateSynthesis). For each
      *  site whose frontier has an edge whose live pointer flows
-     *  through a join Phi, discover the use predicate for that Phi
+     *  through a join Phi, synthesizeFreePredicate the use predicate for that Phi
      *  and record it, keyed by site nid. Discovery is informational
      *  for sites that need no refinement -- the predicate is printed
      *  in the run output -- and becomes a refinement candidate only
-     *  when a SKIPPED frontier edge of the site classifies NOT_USE
+     *  when a SKIPPED frontier edge of the site classifies ZERO_USES_REMAIN
      *  under the predicate (the predicate says no use can happen
      *  through that edge, so the free belongs at the split point;
-     *  see selectPhiPred in runCegar). Runs on the pre-checkpoint
-     *  state (same window as detectAmbiguity): insertAll has run, so
-     *  the SKIPPED frees are visible, but checkTotality() has not
+     *  see selectFreePredicateSplits in refineStatesUntilFrontierExact). Runs on the pre-checkpoint
+     *  state (same window as classifyFrontierEdges): insertFreesAtFrontier has run, so
+     *  the SKIPPED frees are visible, but checkEveryAllocationFreed() has not
      *  yet rebuilt _all/_cfg/_byNid. The candidate set is kept in
      *  _phiPredCandidates for run() to attach to the RunResult. */
     private final Set<Integer> _phiPredCandidates = new HashSet<>();
 
-    private Map<Integer,CpaPhiPred.PhiPredicate> discoverPhiPredicates() {
-        Map<Integer,CpaPhiPred.PhiPredicate> out = new LinkedHashMap<>();
-        CpaStmt st = _cpa.stmt();
+    private Map<Integer,FreePredicateSynthesis.FreePredicate> synthesizeFreePredicates() {
+        Map<Integer,FreePredicateSynthesis.FreePredicate> out = new LinkedHashMap<>();
+        GuardedUsesRemaining st = _analysis.guardedUsesRemaining();
         if( st==null ) return out;
-        for( SiteRecord rec : _sites ) {
+        for( SiteOutcome rec : _sites ) {
             PointsTo.Site site = rec.site;
             NewNode nnn = (NewNode)rec.decision.site;
-            List<String> edges = rec.decision.guardedFrontier.isEmpty()
-                ? rec.decision.frontier : rec.decision.guardedFrontier;
+            List<String> edges = rec.decision.frontierUnderGuards.isEmpty()
+                ? rec.decision.frontier : rec.decision.frontierUnderGuards;
             // Every join Phi of the site, not just the first: a site
             // can flow through several joins (e.g. new#4891 on
             // TicTacToe flows through Phi#14956 and through the
             // ambiguous Phi#6381), and the ambiguous one is the one
             // the split must be judged against. The first predicate
             // is the one printed; all of them are candidate-checked.
-            List<CpaPhiPred.PhiPredicate> sitePreds = new ArrayList<>();
+            List<FreePredicateSynthesis.FreePredicate> sitePreds = new ArrayList<>();
             Set<Integer> seenPhis = new HashSet<>();
             for( String edgeText : edges ) {
                 int arrow = edgeText.indexOf("->");
@@ -1112,23 +1118,23 @@ public final class CpaFreeInsert {
                 if( to==null && !toS.equals("end") ) continue;
                 Node ptr = ptrForEdge(site, nnn, from, to);
                 if( ptr==null ) continue;
-                CpaEdgeAmbiguity.PhiInfo pi = joinPhiFor(ptr, site);
+                FrontierClassification.PhiInfo pi = joinPhiFor(ptr, site);
                 if( pi==null || pi.phi()==null || pi.join()==null ) continue;
                 if( !seenPhis.add(pi.phi()._nid) ) continue;
-                CpaPhiPred.PhiPredicate pred = CpaPhiPred.discover(st, site, pi.phi(), pi.join(), _succ);
+                FreePredicateSynthesis.FreePredicate pred = FreePredicateSynthesis.synthesizeFreePredicate(st, site, pi.phi(), pi.join(), _succ);
                 if( pred!=null ) sitePreds.add(pred);
             }
             if( sitePreds.isEmpty() ) continue;
             out.putIfAbsent(nnn._nid, sitePreds.get(0));
             // Candidate? A SKIPPED frontier edge of this site that
-            // classifies NOT_USE under ANY of the site's predicates:
+            // classifies ZERO_USES_REMAIN under ANY of the site's predicates:
             // the free belongs at the split point, and the
             // downstream-consumer mem lookup (memAtEdge case 5)
             // supplies its mem.
-            for( CpaPhiPred.PhiPredicate pred : sitePreds ) {
-                Map<CFGNode,Set<Set<Integer>>> pg = CpaPhiPred.pathGuards(pred.join(), _succ);
+            for( FreePredicateSynthesis.FreePredicate pred : sitePreds ) {
+                Map<CFGNode,Set<Set<Integer>>> pg = FreePredicateSynthesis.pathGuards(pred.join(), _succ);
                 boolean found = false;
-                for( InsertedFree f : rec.frees ) {
+                for( FreePlacement f : rec.frees ) {
                     if( !f.status.equals("SKIPPED") || f.edge==null ) continue;
                     int arrow = f.edge.indexOf("->");
                     if( arrow < 0 ) continue;
@@ -1138,8 +1144,8 @@ public final class CpaFreeInsert {
                     CFGNode to = toS.equals("end") ? null
                         : (_byNid.get(Integer.parseInt(toS)) instanceof CFGNode t ? t : null);
                     if( to==null && !toS.equals("end") ) continue;
-                    Set<Set<Integer>> eg = CpaPhiPred.edgeGuards(pg, from, to);
-                    if( CpaPhiPred.classify(st, pred, eg)==CpaPhiPred.EdgeClass.NOT_USE ) {
+                    Set<Set<Integer>> eg = FreePredicateSynthesis.edgeGuards(pg, from, to);
+                    if( FreePredicateSynthesis.classifyFrontierEdge(st, pred, eg)==FreePredicateSynthesis.FrontierEdgeClass.ZERO_USES_REMAIN ) {
                         _phiPredCandidates.add(nnn._nid);
                         found = true;
                         break;
@@ -1151,15 +1157,15 @@ public final class CpaFreeInsert {
         return out;
     }
 
-    /** One-line per-run phiPred accounting; null when no predicate
+    /** One-line per-run freePredicateSites accounting; null when no predicate
      *  was discovered. Prints the discovered predicate(s) verbatim:
      *  Allan wants to SEE the predicate CEGAR figured out, not just
      *  its effect. Capped: at most 5 predicates, 3 disjuncts each --
      *  TicTacToe discovers dozens of long DNFs, and printing them
      *  all floods the run output (one uncapped run printed 136KB).
      *  The candidate count (sites with a SKIPPED edge classifying
-     *  NOT_USE) is always printed in full. */
-    private String phiPredSummary(Map<Integer,CpaPhiPred.PhiPredicate> preds) {
+     *  ZERO_USES_REMAIN) is always printed in full. */
+    private String freePredicateSummary(Map<Integer,FreePredicateSynthesis.FreePredicate> preds) {
         if( preds==null || preds.isEmpty() ) return null;
         StringBuilder sb = new StringBuilder("phiPred: " + preds.size() + " predicate(s), "
             + _phiPredCandidates.size() + " candidate(s)");
@@ -1167,7 +1173,7 @@ public final class CpaFreeInsert {
         for( var e : preds.entrySet() ) {
             if( shown>=5 ) break;
             shown++;
-            CpaPhiPred.PhiPredicate p = e.getValue();
+            FreePredicateSynthesis.FreePredicate p = e.getValue();
             sb.append(" new#").append(e.getKey()).append(" Phi#").append(p.phi()._nid)
               .append(" @Region#").append(p.join()._nid)
               .append(" [").append(p.format(_byNid, 3)).append("]");
@@ -1177,32 +1183,32 @@ public final class CpaFreeInsert {
     }
 
     /** May-use of a site at a block, guarded where available, plain
-     *  otherwise (mirrors checkTotality rule (2)); absent = false. */
-    private boolean mayUseAt(PointsTo.Site site, CFGNode b) {
-        Map<CFGNode,Set<PointsTo.Site>> gmay = _cpa.guardedMayUse();
+     *  otherwise (mirrors checkEveryAllocationFreed rule (2)); absent = false. */
+    private boolean usesMayRemainAt(PointsTo.Site site, CFGNode b) {
+        Map<CFGNode,Set<PointsTo.Site>> gmay = _analysis.usesMayRemainUnderGuardsByBlock();
         Set<PointsTo.Site> at = gmay!=null ? gmay.get(b) : null;
         if( at==null ) {
-            Map<CFGNode,Set<PointsTo.Site>> may = _cpa.mayUse();
+            Map<CFGNode,Set<PointsTo.Site>> may = _analysis.usesMayRemainByBlock();
             at = may==null ? null : may.get(b);
         }
         return at!=null && at.contains(site);
     }
 
-    /** Apply one phiJoin plan for arm edge `arm` (keyed in
-     *  _refs.phiJoin). Returns true iff the join free was inserted:
+    /** Apply one phiJoinSites plan for arm edge `arm` (keyed in
+     *  _splits.phiJoinSites). Returns true iff the join free was inserted:
      *  the arm edge is then refined away (caller removes it from
      *  the normal loop) and the exit edge is claimed. */
-    private boolean applyPhiJoin(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                                 CpaFree.Decision d, Edge arm, Node armPtr, Set<String> claimedExit) {
-        CpaEdgeAmbiguity.PhiInfo pi = joinPhiFor(armPtr, site);
+    private boolean placeFreeAtPhiJoin(SiteOutcome rec, PointsTo.Site site, NewNode nnn,
+                                 FirstNonUseAnalysis.SiteDecision d, Edge arm, Node armPtr, Set<String> claimedExit) {
+        FrontierClassification.PhiInfo pi = joinPhiFor(armPtr, site);
         if( pi==null || pi.phi()==null || pi.join()==null ) { phiJoinReject("no-join-phi"); return false; }
-        if( pi.purity()!=CpaEdgeAmbiguity.PhiPurity.PURE ) { phiJoinReject("not-pure:"+pi.purity()); return false; }
+        if( pi.purity()!=FrontierClassification.PhiSitePurity.PURE ) { phiJoinReject("not-pure:"+pi.purity()); return false; }
         CFGNode join = pi.join();
         if( join instanceof LoopNode ) { phiJoinReject("loop-join"); return false; }
         List<CFGNode> succs = _succ.getOrDefault(join, List.of());
         if( succs.isEmpty() ) { phiJoinReject("no-exit-edge"); return false; }
         for( CFGNode s : succs )
-            if( mayUseAt(site, s) ) { phiJoinReject("successor-live"); return false; }
+            if( usesMayRemainAt(site, s) ) { phiJoinReject("successor-live"); return false; }
         // The exit edge: a Region successor puts the free at the end
         // of the join block (covering every path through the join);
         // otherwise the join must have a single successor, whose
@@ -1222,25 +1228,25 @@ public final class CpaFreeInsert {
         if( !ok ) { phiJoinReject("exit-unplaceable"); return false; }
         _phiJoinApplied++;
         claimedExit.add(exit.text());
-        rec.frees.add(new InsertedFree(d, null, null, arm.text(), "SKIPPED",
+        rec.frees.add(new FreePlacement(d, null, null, arm.text(), "SKIPPED",
             "phiJoin-refined: join Phi#" + pi.phi()._nid + " freed at exit edge " + exit.text(), null));
         return true;
     }
 
-    private CpaEdgeAmbiguity.AmbiguityReport detectAmbiguity() {
-        List<CpaEdgeAmbiguity.AmbiguousEdge> amb = new ArrayList<>();
-        Map<CpaEdgeAmbiguity.Cause,Integer> byCause = new EnumMap<>(CpaEdgeAmbiguity.Cause.class);
+    private FrontierClassification.FrontierClassificationReport classifyFrontierEdges() {
+        List<FrontierClassification.UnresolvedFrontierEdge> amb = new ArrayList<>();
+        Map<FrontierClassification.UnresolvedCause,Integer> byUnresolvedCause = new EnumMap<>(FrontierClassification.UnresolvedCause.class);
         int resolved = 0, frontier = 0, guardAmb = 0, factoryEx = 0, entryArt = 0, outScope = 0;
         int loopCarriedSites = 0;
-        CpaStmt st = _cpa.stmt();
-        for( SiteRecord rec : _sites ) {
+        GuardedUsesRemaining st = _analysis.guardedUsesRemaining();
+        for( SiteOutcome rec : _sites ) {
             if( rec.factoryReturned ) { factoryEx++; continue; }
             PointsTo.Site site = rec.site;
             if( site==null || !(rec.decision.site instanceof NewNode nnn) ) continue;
             if( rec.status.equals("SKIPPED") && isLoopCarried(rec) ) loopCarriedSites++;
             Map<String,Boolean> insertedByEdge = new HashMap<>();
             Map<String,String> noteByEdge = new HashMap<>();
-            for( InsertedFree f : rec.frees ) {
+            for( FreePlacement f : rec.frees ) {
                 if( f.status.equals("INSERTED") ) insertedByEdge.put(f.edge, true);
                 else if( f.status.equals("SKIPPED") && f.detail!=null
                     && f.detail.startsWith("phiJoin-refined:") ) insertedByEdge.put(f.edge, true);
@@ -1249,7 +1255,7 @@ public final class CpaFreeInsert {
             }
             boolean loopCarried = isLoopCarried(rec);
             boolean anyInserted = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED"));
-            // In-scope edges for this site, mirroring insertForSite's
+            // In-scope edges for this site, mirroring placeFreeForSite's
             // split: the allocating function plus its transitive
             // callers. Anything else is a callee edge (a use of a
             // parameter in a callee, whose free belongs in the caller)
@@ -1262,7 +1268,7 @@ public final class CpaFreeInsert {
                 callerSet = new HashSet<>(transitiveCallers(siteFun));
                 callerSet.add(siteFun);
             }
-            for( String fe : rec.decision.guardedFrontier ) {
+            for( String fe : rec.decision.frontierUnderGuards ) {
                 frontier++;
                 if( insertedByEdge.getOrDefault(fe, false) ) { resolved++; continue; }
                 int arrow = fe.indexOf("->");
@@ -1280,7 +1286,7 @@ public final class CpaFreeInsert {
                 boolean inScope = callerSet!=null && callerSet.contains(ff)
                     && (to==null || callerSet.contains(tf));
                 String note = noteByEdge.get(fe);
-                CpaEdgeAmbiguity.GuardMeasurement gm = CpaEdgeAmbiguity.measureGuard(
+                FrontierClassification.GuardSplitMeasurement gm = FrontierClassification.measureGuardSplit(
                     st, site, from, to,
                     ifNid -> {
                         Node n = _byNid.get(ifNid);
@@ -1288,19 +1294,19 @@ public final class CpaFreeInsert {
                     },
                     this::dominates);
                 if( gm.ambiguous() ) guardAmb++;
-                CpaEdgeAmbiguity.Cause cause;
+                FrontierClassification.UnresolvedCause cause;
                 String datum;
                 boolean refinable = false;
                 if( note!=null && note.contains("needs field-load synthesis") ) {
-                    cause = CpaEdgeAmbiguity.Cause.FIELD_LOAD;
+                    cause = FrontierClassification.UnresolvedCause.FIELD_LOAD;
                     datum = "cross-function Return edge; no field of the returned object holds this site";
                 } else if( note!=null && note.contains("no mem value found at edge") ) {
                     if( to instanceof CProjNode p && p.in(0) instanceof IfNode iff ) {
-                        cause = CpaEdgeAmbiguity.Cause.NO_MEM_IF;
+                        cause = FrontierClassification.UnresolvedCause.NO_MEM_IF;
                         datum = "If#" + iff._nid;
                         refinable = true; // predecessor-walk mem (memAtEndOfBlock)
                     } else {
-                        cause = CpaEdgeAmbiguity.Cause.OTHER;
+                        cause = FrontierClassification.UnresolvedCause.OTHER;
                         datum = "no mem at edge " + fe + " (successor is not an If arm)";
                     }
                 } else if( note!=null && note.contains("not placeable here") ) {
@@ -1312,56 +1318,56 @@ public final class CpaFreeInsert {
                     // stays OTHER. Only a genuine join / loop-head
                     // Region is PHI_DISAGREE.
                     if( defB instanceof RegionNode && !(defB instanceof FunNode) ) {
-                        CpaEdgeAmbiguity.PhiInfo pi = joinPhiFor(ptr, site);
+                        FrontierClassification.PhiInfo pi = joinPhiFor(ptr, site);
                         String phiDatum = pi==null ? "no value-Phi at join"
                             : "phi#" + pi.phi()._nid + " " + pi.purity();
                         datum = "ptr#" + (ptr==null ? -1 : ptr._nid)
                             + " defBlock Region#" + defB._nid + " " + phiDatum;
-                        cause = CpaEdgeAmbiguity.Cause.PHI_DISAGREE;
-                        refinable = pi!=null && pi.purity()==CpaEdgeAmbiguity.PhiPurity.PURE;
+                        cause = FrontierClassification.UnresolvedCause.PHI_DISAGREE;
+                        refinable = pi!=null && pi.purity()==FrontierClassification.PhiSitePurity.PURE;
                     } else {
-                        cause = CpaEdgeAmbiguity.Cause.OTHER;
+                        cause = FrontierClassification.UnresolvedCause.OTHER;
                         datum = "ptr#" + (ptr==null ? -1 : ptr._nid)
                             + " defBlock#" + (defB==null ? -1 : defB._nid)
                             + (defB instanceof FunNode ? " (function-entry Region, not a join)" : " (not a Region)");
                     }
                 } else if( note!=null && note.contains("successor ctrl input is not the edge source") ) {
-                    cause = CpaEdgeAmbiguity.Cause.CTRL_SHAPE;
+                    cause = FrontierClassification.UnresolvedCause.CTRL_SHAPE;
                     datum = note;
                 } else if( gm.ambiguous() ) {
-                    cause = CpaEdgeAmbiguity.Cause.GUARD;
+                    cause = FrontierClassification.UnresolvedCause.GUARD;
                     datum = "If#" + gm.ifNid() + " arm " + gm.arm()
                         + (gm.ifDominatesEdge() ? " dominates edge" : " does NOT dominate edge");
                     refinable = gm.ifDominatesEdge();
                 } else if( fromNid==2 ) {
-                    cause = CpaEdgeAmbiguity.Cause.OTHER;
+                    cause = FrontierClassification.UnresolvedCause.OTHER;
                     datum = "entry edge (flat-CFG artifact: no pointer in scope at program entry)";
                     entryArt++;
                 } else if( !inScope ) {
-                    cause = CpaEdgeAmbiguity.Cause.OTHER;
+                    cause = FrontierClassification.UnresolvedCause.OTHER;
                     datum = "callee / out-of-scope edge (free belongs in the caller, not here)";
                     outScope++;
                 } else if( loopCarried ) {
-                    cause = CpaEdgeAmbiguity.Cause.LOOP_CARRIED;
+                    cause = FrontierClassification.UnresolvedCause.LOOP_CARRIED;
                     datum = "statement fallback gate-blocked on all " + _stmtGate.get(nnn._nid)[0] + " use block(s)";
                 } else if( note==null ) {
-                    cause = CpaEdgeAmbiguity.Cause.OTHER;
+                    cause = FrontierClassification.UnresolvedCause.OTHER;
                     datum = anyInserted
                         ? "caller edge not tried (an in-function free already exists)"
                         : "edge never attempted (in-scope)";
                 } else {
-                    cause = CpaEdgeAmbiguity.Cause.OTHER;
+                    cause = FrontierClassification.UnresolvedCause.OTHER;
                     datum = note;
                 }
-                amb.add(new CpaEdgeAmbiguity.AmbiguousEdge(nnn._nid, fe, cause, datum, refinable));
-                byCause.merge(cause, 1, Integer::sum);
+                amb.add(new FrontierClassification.UnresolvedFrontierEdge(nnn._nid, fe, cause, datum, refinable));
+                byUnresolvedCause.merge(cause, 1, Integer::sum);
             }
         }
-        return new CpaEdgeAmbiguity.AmbiguityReport(amb, byCause, resolved, frontier,
+        return new FrontierClassification.FrontierClassificationReport(amb, byUnresolvedCause, resolved, frontier,
             guardAmb, factoryEx, entryArt, outScope, loopCarriedSites);
     }
 
-    private void insertForSite(SiteRecord rec, PointsTo.Site site, NewNode nnn, CpaFree.Decision d) {
+    private void placeFreeForSite(SiteOutcome rec, PointsTo.Site site, NewNode nnn, FirstNonUseAnalysis.SiteDecision d) {
         CFGNode allocCfg = cfgOf(nnn);
         FunNode siteFun = allocCfg==null ? null : funOf(allocCfg);
 
@@ -1380,9 +1386,9 @@ public final class CpaFreeInsert {
         // of a parameter, and the free belongs in the caller after the
         // call returns. Edges out of Start (2->X, function entries)
         // are dropped as before: no pointer is in scope there.
-        // (CEGAR's crossFun knob is subsumed by this for site edges;
+        // (CEGAR's callerFrontierSites knob is subsumed by this for site edges;
         // it is retained for the factory-value path, which still gates
-        // on valueCrossFun.)
+        // on returnedValueFrontierSites.)
         Set<FunNode> callerSet = null;
         if( siteFun!=null ) {
             callerSet = new HashSet<>(transitiveCallers(siteFun));
@@ -1390,7 +1396,7 @@ public final class CpaFreeInsert {
         }
         List<Edge> inFunEdges = new ArrayList<>();
         List<Edge> crossEdges = new ArrayList<>();
-        for( String fe : d.guardedFrontier ) {
+        for( String fe : d.frontierUnderGuards ) {
             int arrow = fe.indexOf("->");
             int fromNid = Integer.parseInt(fe.substring(0, arrow));
             String toS = fe.substring(arrow+2);
@@ -1414,7 +1420,7 @@ public final class CpaFreeInsert {
         // Uses of this site inside its own function? The fallback (free
         // right after the allocation) is only sound when there are none.
         boolean usesInFun = false;
-        for( CFGNode u : _cpa.uses().getOrDefault(site, Set.of()) )
+        for( CFGNode u : _analysis.uses().getOrDefault(site, Set.of()) )
             if( funOf(u)==siteFun ) { usesInFun = true; break; }
 
         switch( d.kind ) {
@@ -1461,18 +1467,18 @@ public final class CpaFreeInsert {
         if( refine ) {
             rec.status = "REFINED";
             rec.reclamation = reclamationBoundary(rec, site, nnn, d, edges, siteFun);
-            rec.frees.add(new InsertedFree(d, null, null, edges.isEmpty() ? "fallback" : edges.get(0).text(),
+            rec.frees.add(new FreePlacement(d, null, null, edges.isEmpty() ? "fallback" : edges.get(0).text(),
                 "REFINED", "mode-1 free analysis authorizes " + d.kind + "; " + rec.reclamationNote, null));
             return;
         }
 
-        if( factoryReturned ) { insertFactoryValues(rec, site, nnn, d); return; }
+        if( factoryReturned ) { placeFreesForReturnedValues(rec, site, nnn, d); return; }
 
         // CEGAR recency refinement: if the loop refined this site to
         // OLD-instance frees, insert the per-iteration free of the
         // previous instance now; the normal edge insertion below still
         // places the most-recent instance's free.
-        if( _refs.oldFree.contains(nnn._nid) ) insertOldFree(rec, site, nnn, d);
+        if( _splits.abandonmentOldInstanceSites.contains(nnn._nid) ) insertAbandonmentFreeOldInstance(rec, site, nnn, d);
 
         if( edges.isEmpty() && !usesInFun ) {
             // Never used in its own function: free right after the allocation.
@@ -1482,8 +1488,8 @@ public final class CpaFreeInsert {
             rec.status = "INSERTED";
             return;
         }
-        // Edge-CEGAR phiJoin plans (see applyPhiJoin): for each arm
-        // edge keyed in _refs.phiJoin, replace the arm-edge placement
+        // Edge-CEGAR phiJoinSites plans (see placeFreeAtPhiJoin): for each arm
+        // edge keyed in _splits.phiJoinSites, replace the arm-edge placement
         // with a free of the join Phi at the join's exit edge. The
         // pre-process runs over in-function and caller edges alike; a
         // refined-away arm edge is removed from its list, and an exit
@@ -1492,11 +1498,11 @@ public final class CpaFreeInsert {
         // there would free the arm pointer, a different node denoting
         // the same object, i.e. a double free).
         Set<String> claimedExit = new HashSet<>();
-        if( !_refs.phiJoin.isEmpty() ) {
+        if( !_splits.phiJoinSites.isEmpty() ) {
             for( List<Edge> list : List.of(edges, crossEdges) ) {
                 for( Edge e : new ArrayList<>(list) ) {
-                    if( !_refs.phiJoin.contains(nnn._nid + ":" + e.text()) ) continue;
-                    if( applyPhiJoin(rec, site, nnn, d, e,
+                    if( !_splits.phiJoinSites.contains(nnn._nid + ":" + e.text()) ) continue;
+                    if( placeFreeAtPhiJoin(rec, site, nnn, d, e,
                             ptrForEdge(site, nnn, e.from(), e.to()), claimedExit) )
                         list.remove(e);
                 }
@@ -1504,7 +1510,7 @@ public final class CpaFreeInsert {
         }
         for( Edge e : edges ) {
             if( claimedExit.contains(e.text()) ) {
-                rec.frees.add(new InsertedFree(d, null, null, e.text(), "SKIPPED",
+                rec.frees.add(new FreePlacement(d, null, null, e.text(), "SKIPPED",
                     "phiJoin-claimed: exit edge already freed by the join-Phi free", null));
                 continue;
             }
@@ -1518,7 +1524,7 @@ public final class CpaFreeInsert {
             // edges (the CEGAR loop used to be the only route here).
             for( Edge e : crossEdges ) {
                 if( claimedExit.contains(e.text()) ) {
-                    rec.frees.add(new InsertedFree(d, null, null, e.text(), "SKIPPED",
+                    rec.frees.add(new FreePlacement(d, null, null, e.text(), "SKIPPED",
                         "phiJoin-claimed: exit edge already freed by the join-Phi free", null));
                     continue;
                 }
@@ -1571,7 +1577,7 @@ public final class CpaFreeInsert {
     }
 
     /** Per-value insertion for a factory-returned site. */
-    private void insertFactoryValues(SiteRecord rec, PointsTo.Site site, NewNode nnn, CpaFree.Decision d) {
+    private void placeFreesForReturnedValues(SiteOutcome rec, PointsTo.Site site, NewNode nnn, FirstNonUseAnalysis.SiteDecision d) {
         List<Node> values = rec.callResultValues;
         if( values.isEmpty() ) {
             rec.status = "SKIPPED";
@@ -1582,18 +1588,18 @@ public final class CpaFreeInsert {
             CFGNode vcfg = cfgOf(v);
             FunNode vfun = vcfg==null ? null : funOf(vcfg);
             if( vfun==null ) {
-                rec.frees.add(new InsertedFree(d, null, null, "value#"+v._nid, "SKIPPED",
+                rec.frees.add(new FreePlacement(d, null, null, "value#"+v._nid, "SKIPPED",
                     "no function for call-result value", null));
                 continue;
             }
-            List<Edge> vedges = frontierForValue(v, vfun);
+            List<Edge> vedges = firstNonUseFrontierForValue(v, vfun);
             if( vedges.isEmpty() ) {
                 if( valueEscapes(v, vfun) ) {
                     // Transferred to the caller via Return: no free in
                     // this function. (The caller's call-result value is
                     // checked separately; freeing here would hand the
                     // caller a freed pointer.)
-                    rec.frees.add(new InsertedFree(d, null, null, "value#"+v._nid, "SKIPPED",
+                    rec.frees.add(new FreePlacement(d, null, null, "value#"+v._nid, "SKIPPED",
                         "value escapes via Return; freed on the caller's call-result value", null));
                     continue;
                 }
@@ -1604,9 +1610,9 @@ public final class CpaFreeInsert {
                 // frontier cannot see), freeing here is a
                 // free-before-use; leave it SKIPPED for the caller's
                 // own value to cover.
-                if( _refs.valueCrossFun.contains(v._nid)
-                    && mayUseForValue(v, null).values().stream().anyMatch(b -> b) ) {
-                    rec.frees.add(new InsertedFree(d, null, null, "value#"+v._nid, "SKIPPED",
+                if( _splits.returnedValueFrontierSites.contains(v._nid)
+                    && usesMayRemainForValue(v, null).values().stream().anyMatch(b -> b) ) {
+                    rec.frees.add(new FreePlacement(d, null, null, "value#"+v._nid, "SKIPPED",
                         "value is used somewhere but has no frontier edge in this function; not freed here (cross-function placement needed)", null));
                     continue;
                 }
@@ -1618,7 +1624,7 @@ public final class CpaFreeInsert {
                     if( M==null ) M = new ProjNode(cend, 1, ScopeNode.MEM0).init();
                 }
                 if( M==null ) {
-                    rec.frees.add(new InsertedFree(d, null, null, "value#"+v._nid, "SKIPPED",
+                    rec.frees.add(new FreePlacement(d, null, null, "value#"+v._nid, "SKIPPED",
                         "no mem after the call", null));
                     continue;
                 }
@@ -1666,10 +1672,10 @@ public final class CpaFreeInsert {
      *  retaining field is read after supersession (guard refuses),
      *  loops with more than one live instance per iteration, or
      *  sites whose loop Phi cannot be found. */
-    private void insertOldFree(SiteRecord rec, PointsTo.Site site, NewNode nnn, CpaFree.Decision d) {
+    private void insertAbandonmentFreeOldInstance(SiteOutcome rec, PointsTo.Site site, NewNode nnn, FirstNonUseAnalysis.SiteDecision d) {
         CFGNode allocB = cfgOf(nnn);
         if( allocB==null || !inLoop(allocB) ) {
-            rec.frees.add(new InsertedFree(d, null, null, "old-instance", "SKIPPED",
+            rec.frees.add(new FreePlacement(d, null, null, "old-instance", "SKIPPED",
                 "OLD-instance refinement does not apply: allocation is not in a loop", null));
             return;
         }
@@ -1693,7 +1699,7 @@ public final class CpaFreeInsert {
             if( phi!=null ) break;
         }
         if( phi==null ) {
-            rec.frees.add(new InsertedFree(d, null, null, "old-instance", "SKIPPED",
+            rec.frees.add(new FreePlacement(d, null, null, "old-instance", "SKIPPED",
                 "OLD-instance refinement does not apply: no loop-carried Phi found for the site", null));
             return;
         }
@@ -1706,7 +1712,7 @@ public final class CpaFreeInsert {
             if( base==null ) continue;
             PointsTo.Points p = _code._allocation._pointsTo.getPts(base);
             if( p!=null && p._sites.contains(site) ) {
-                rec.frees.add(new InsertedFree(d, null, null, "old-instance", "SKIPPED",
+                rec.frees.add(new FreePlacement(d, null, null, "old-instance", "SKIPPED",
                     "OLD-instance refinement does not apply: reference field `"+ld._name
                     +"` is loaded from the site (Load#"+ld._nid+"); old instances are observable", null));
                 return;
@@ -1718,16 +1724,16 @@ public final class CpaFreeInsert {
         // store of the new head), so it takes the block's end mem.
         Node M = memAtEndOfBlock(allocB);
         if( M==null ) {
-            rec.frees.add(new InsertedFree(d, null, null, "old-instance", "SKIPPED",
+            rec.frees.add(new FreePlacement(d, null, null, "old-instance", "SKIPPED",
                 "OLD-instance refinement does not apply: no mem value at end of loop body block", null));
             return;
         }
         int before = rec.frees.size();
         insertAtBlockEnd(rec, site, nnn, d, allocB, M, phi, "old-instance");
         for( int i=before; i<rec.frees.size(); i++ ) {
-            InsertedFree f = rec.frees.get(i);
+            FreePlacement f = rec.frees.get(i);
             if( f.status.equals("INSERTED") ) {
-                f.oldInstance = true;
+                f.abandonmentOldInstance = true;
                 f.detail += " (OLD instance: frees loop-carried Phi#"+phi._nid
                     + ", the previous iteration's object; MR free covers the last instance)";
             }
@@ -1768,8 +1774,8 @@ public final class CpaFreeInsert {
 
     /** Frame/region-exit boundary blocks whose traversal the totality
      *  checker treats as covering the site (mode 2 only). */
-    private List<CFGNode> reclamationBoundary(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                                              CpaFree.Decision d, List<Edge> edges, FunNode siteFun) {
+    private List<CFGNode> reclamationBoundary(SiteOutcome rec, PointsTo.Site site, NewNode nnn,
+                                              FirstNonUseAnalysis.SiteDecision d, List<Edge> edges, FunNode siteFun) {
         switch( d.kind ) {
         case "FIXED_SLOT", "OPEN_TIP" -> {
             // Reclaimed at frame exit: every path reaches a Return of this function.
@@ -1979,7 +1985,7 @@ public final class CpaFreeInsert {
      *  and the frontier would be pushed past an earlier free. A Call
      *  use also counts at its CallEnd (the callee reads the argument
      *  during the call). */
-    private Map<CFGNode,Boolean> mayUseForValue(Node v, FunNode memFun) {
+    private Map<CFGNode,Boolean> usesMayRemainForValue(Node v, FunNode memFun) {
         Stats.mayUseForValueCalls++;
         Set<CFGNode> useLocs = new HashSet<>();
         // Memory-mediated uses (frontier computation only, when
@@ -1989,7 +1995,7 @@ public final class CpaFreeInsert {
         // ... read(first) loads Test.first into a fresh value).
         // Pure value-flow (flowsInto) misses those, so the
         // frontier landed right after the store -- a free before
-        // the read call, caught by CpaSchedCheck. The site's
+        // the read call, caught by ScheduledOrderCheck. The site's
         // recorded use nodes cover them: every use attributed to
         // any site in v's points-to, in v's own function, is a use
         // of the object v denotes. This can only push the frontier
@@ -2001,7 +2007,7 @@ public final class CpaFreeInsert {
             : _code._allocation._pointsTo.getPts(v);
         if( vp!=null )
             for( PointsTo.Site s : vp._sites )
-                for( Node u : _cpa.useNodes().getOrDefault(s, Set.of()) ) {
+                for( Node u : _analysis.useNodes().getOrDefault(s, Set.of()) ) {
                     if( u instanceof FreeNode ) continue;
                     CFGNode at = cfgOf(u);
                     if( at!=null && funOf(at)==memFun ) useLocs.add(at);
@@ -2043,9 +2049,9 @@ public final class CpaFreeInsert {
      *  hand the caller a freed pointer; the free belongs on the
      *  caller's call-result value instead (which findCallResultValues
      *  picks up separately). */
-    private List<Edge> frontierForValue(Node v, FunNode vfun) {
+    private List<Edge> firstNonUseFrontierForValue(Node v, FunNode vfun) {
         Stats.frontierForValueCalls++;
-        // Memory-mediated extension guards (see mayUseForValue):
+        // Memory-mediated extension guards (see usesMayRemainForValue):
         // only when the object cannot outlive vfun -- v does not
         // flow into a Return of vfun, and no recorded use of its
         // sites sits in a transitive caller of vfun (such a use
@@ -2058,9 +2064,9 @@ public final class CpaFreeInsert {
         boolean extend = vfun!=null && transitiveCallers(vfun).isEmpty()
             && !valueEscapesViaReturn(v, vfun)
             && !siteUsedInCallers(v, vfun);
-        List<Edge> pure = frontierEdges(v, vfun, mayUseForValue(v, null));
+        List<Edge> pure = firstNonUseEdges(v, vfun, usesMayRemainForValue(v, null));
         if( !extend ) return pure;
-        List<Edge> ext = frontierEdges(v, vfun, mayUseForValue(v, vfun));
+        List<Edge> ext = firstNonUseEdges(v, vfun, usesMayRemainForValue(v, vfun));
         return ext.isEmpty() ? pure : ext;
     }
 
@@ -2078,21 +2084,21 @@ public final class CpaFreeInsert {
         PointsTo.Points vp = _code._allocation._pointsTo.getPts(v);
         if( vp==null ) return false;
         for( PointsTo.Site s : vp._sites )
-            for( Node u : _cpa.useNodes().getOrDefault(s, Set.of()) ) {
+            for( Node u : _analysis.useNodes().getOrDefault(s, Set.of()) ) {
                 CFGNode at = cfgOf(u);
                 if( at!=null && callers.contains(funOf(at)) ) return true;
             }
         return false;
     }
 
-    private List<Edge> frontierEdges(Node v, FunNode vfun,
+    private List<Edge> firstNonUseEdges(Node v, FunNode vfun,
                                      Map<CFGNode,Boolean> may) {
         // CEGAR: when this value was refined to cross-function
         // placement, its frontier may lie in its function's transitive
         // callers (the value escapes there via Return); otherwise the
         // frontier is in-function only, as before.
         Set<FunNode> allowed = null;
-        if( _refs.valueCrossFun.contains(v._nid) && vfun!=null ) {
+        if( _splits.returnedValueFrontierSites.contains(v._nid) && vfun!=null ) {
             allowed = new HashSet<>(transitiveCallers(vfun));
             allowed.add(vfun);
         }
@@ -2103,7 +2109,7 @@ public final class CpaFreeInsert {
                 if( funOf(c)!=vfun ) continue;
             } else if( !allowed.contains(funOf(c)) ) continue;
             // Every may-false successor is a frontier edge (same
-            // completeness fix as CpaFree.decide(): the old form broke
+            // completeness fix as FirstNonUseAnalysis.classifySites(): the old form broke
             // at the first live successor and dropped genuine edges
             // that followed it in _succ order).
             for( CFGNode s : _succ.getOrDefault(c, List.of()) ) {
@@ -2120,7 +2126,7 @@ public final class CpaFreeInsert {
     }
 
     // A CFG node is inside loop L iff L dominates it AND it can reach L
-    // again (it lies on a cycle through L). Mirrors CpaFree.inLoop.
+    // again (it lies on a cycle through L). Mirrors FirstNonUseAnalysis.inLoop.
     private boolean inLoop(CFGNode c) {
         Stats.inLoopCalls++;
         for( CFGNode l : _cfg ) {
@@ -2356,11 +2362,11 @@ public final class CpaFreeInsert {
         // three cases look at the successor; when the successor carries
         // no mem input of its own, the edge's mem version is the last
         // mem produced in the predecessor block. This used to be a
-        // CEGAR-gated refinement (memEdges); it is a sound lookup of a
+        // CEGAR-gated refinement (edgeMemorySplits); it is a sound lookup of a
         // value the predecessor defines, so it is on by construction
         // now -- placeable() below stays the guard that the mem (and
         // the pointer) actually dominate the free's block. The CEGAR
-        // memEdges knob is retained but no longer gates anything.
+        // edgeMemorySplits knob is retained but no longer gates anything.
         // The lookup is successor-aware (see memAtEndOfBlock): the
         // mem must be the version live on THIS edge, not the first
         // successor Region's MemPhi input.
@@ -2386,7 +2392,7 @@ public final class CpaFreeInsert {
             }
         }
         if( m!=null ) return m;
-        // 5. Phi-predicate (CEGAR phiPred): the mem flowing on this
+        // 5. Phi-predicate (CEGAR freePredicateSites): the mem flowing on this
         //    path -- the first mem value consumed downstream of the
         //    edge. Case 4 fails when the predecessor block has two mem
         //    sinks that do not consume each other (the Phi case: a
@@ -2394,13 +2400,13 @@ public final class CpaFreeInsert {
         //    b-stores in the join block), so "the" end mem is
         //    ambiguous between partitions. The downstream lookup
         //    resolves it per edge: the mem the successor chain
-        //    actually consumes on this path. Gated on the phiPred
-        //    refinement key for this site (see CpaPhiPred): the
+        //    actually consumes on this path. Gated on the freePredicateSites
+        //    refinement key for this site (see FreePredicateSynthesis): the
         //    predicate must say no use can happen through this edge
-        //    (NOT_USE) for the free to belong here at all.
+        //    (ZERO_USES_REMAIN) for the free to belong here at all.
         //    placeable() stays the guard that the value dominates
         //    the free's block.
-        if( edgeKey!=null && _refs.phiPred.contains(siteNidOf(edgeKey)) )
+        if( edgeKey!=null && _splits.freePredicateSites.contains(siteNidOf(edgeKey)) )
             return memDownstream(s, c);
         return null;
     }
@@ -2420,7 +2426,7 @@ public final class CpaFreeInsert {
      *  Region's block; at any other block head take the first
      *  mem-using node's mem input. Bounded (depth 8); null when the
      *  walk finds no mem consumer. This is the per-edge answer to
-     *  the two-partition ambiguity of case 4: the mem the successor
+     *  the two-partition frontierClassification of case 4: the mem the successor
      *  chain actually consumes on THIS path, not "the" end mem of
      *  the predecessor block. */
     private Node memDownstream(CFGNode s, CFGNode c) {
@@ -2584,13 +2590,13 @@ public final class CpaFreeInsert {
             && (defM==null || dominatesOrEntry(defM, fb));
     }
 
-    private boolean placeable(SiteRecord rec, CpaFree.Decision d, String edgeText,
+    private boolean placeable(SiteOutcome rec, FirstNonUseAnalysis.SiteDecision d, String edgeText,
                               Node ptr, Node mem, Node ctrlNode) {
         if( placeableCheck(ptr, mem, ctrlNode) ) return true;
         CFGNode fb = ctrlNode instanceof CFGNode c ? headOf(c) : null;
         CFGNode defP = ptr==null ? null : defBlock(ptr);
         CFGNode defM = mem==null ? null : defBlock(mem);
-        rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
+        rec.frees.add(new FreePlacement(d, null, null, edgeText, "SKIPPED",
             "free not placeable here: pointer/mem def does not dominate free block"
             + " (free#" + (fb==null ? -1 : fb._nid)
             + " ptrDef#" + (defP==null ? -1 : defP._nid)
@@ -2616,25 +2622,25 @@ public final class CpaFreeInsert {
     private static final int ADV_BUDGET = 32;
     private final Map<Node,Map<CFGNode,Boolean>> _valueMayCache = new IdentityHashMap<>();
 
-    private Map<CFGNode,Boolean> mayUseForValueCached(Node v) {
-        return _valueMayCache.computeIfAbsent(v, x -> mayUseForValue(x, null));
+    private Map<CFGNode,Boolean> usesMayRemainForValueCached(Node v) {
+        return _valueMayCache.computeIfAbsent(v, x -> usesMayRemainForValue(x, null));
     }
 
     /** tryAdvance, plus an alias entry for the ORIGINAL edge when the
      *  advance succeeds: the free sits at the advanced edge, but the
-     *  original edge's ambiguity is resolved by it, so the detector
+     *  original edge's frontierClassification is resolved by it, so the detector
      *  must see an INSERTED entry under the original edge text. The
      *  alias shares the free (same node, same afterBlock); the
      *  totality checker treats it as the same covering event. */
-    private boolean tryAdvanceAliased(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                                      CpaFree.Decision d, CFGNode c, CFGNode s, Node ptr,
+    private boolean tryAdvanceAliased(SiteOutcome rec, PointsTo.Site site, NewNode nnn,
+                                      FirstNonUseAnalysis.SiteDecision d, CFGNode c, CFGNode s, Node ptr,
                                       int budget, String origEdge) {
         int before = rec.frees.size();
         if( !tryAdvance(rec, site, nnn, d, c, s, ptr, budget) ) return false;
         for( int i=before; i<rec.frees.size(); i++ ) {
-            InsertedFree f = rec.frees.get(i);
+            FreePlacement f = rec.frees.get(i);
             if( f.status.equals("INSERTED") ) {
-                rec.frees.add(new InsertedFree(d, f.free, f.ptr, origEdge, "INSERTED",
+                rec.frees.add(new FreePlacement(d, f.free, f.ptr, origEdge, "INSERTED",
                     "advanced to " + f.edge, f.afterBlock));
                 break;
             }
@@ -2642,11 +2648,11 @@ public final class CpaFreeInsert {
         return true;
     }
 
-    private boolean tryAdvance(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                               CpaFree.Decision d, CFGNode c, CFGNode s, Node ptr, int budget) {
+    private boolean tryAdvance(SiteOutcome rec, PointsTo.Site site, NewNode nnn,
+                               FirstNonUseAnalysis.SiteDecision d, CFGNode c, CFGNode s, Node ptr, int budget) {
         if( budget<=0 || s==null || ptr==null ) return false;
-        Map<CFGNode,Boolean> valMay = mayUseForValueCached(ptr);
-        Map<CFGNode,Set<PointsTo.Site>> siteMay = _cpa.mayUse();
+        Map<CFGNode,Boolean> valMay = usesMayRemainForValueCached(ptr);
+        Map<CFGNode,Set<PointsTo.Site>> siteMay = _analysis.usesMayRemainByBlock();
         Set<CFGNode> seen = new HashSet<>();
         CFGNode cur = s;
         int steps = 0;
@@ -2744,13 +2750,13 @@ public final class CpaFreeInsert {
         if( old.nIns()>1 && old.in(1)==m ) old.setDef(1, memOut);
     }
 
-    private void insertOnEdge(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                              CpaFree.Decision d, CFGNode c, CFGNode s, String edgeText, Node ptr,
+    private void insertOnEdge(SiteOutcome rec, PointsTo.Site site, NewNode nnn,
+                              FirstNonUseAnalysis.SiteDecision d, CFGNode c, CFGNode s, String edgeText, Node ptr,
                               int advBudget) {
         Stats.insertOnEdgeCalls++;
         Node M = s==null ? null : memAtEdge(c, s, rec.decision.site._nid + ":" + edgeText);
         if( s!=null && M==null ) {
-            rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
+            rec.frees.add(new FreePlacement(d, null, null, edgeText, "SKIPPED",
                 "no mem value found at edge", null));
             return;
         }
@@ -2769,7 +2775,7 @@ public final class CpaFreeInsert {
                     if( o instanceof ReturnNode ret && funOf(ret)==funOf(c) ) { term = ret; break; }
             }
             if( term==null ) {
-                rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
+                rec.frees.add(new FreePlacement(d, null, null, edgeText, "SKIPPED",
                     "no terminal Return in block", null));
                 return;
             }
@@ -2797,7 +2803,7 @@ public final class CpaFreeInsert {
                 if( ch!=null ) { ridx = i; chain = ch; break; }
             }
             if( ridx<0 ) {
-                rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
+                rec.frees.add(new FreePlacement(d, null, null, edgeText, "SKIPPED",
                     "Region has no input equal to the edge source", null));
                 return;
             }
@@ -2865,7 +2871,7 @@ public final class CpaFreeInsert {
             if( chain==null ) chain = chainHead(s.in(0), fc);
             CFGNode T = succPastFrees(fc);
             if( T==null ) {
-                rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
+                rec.frees.add(new FreePlacement(d, null, null, edgeText, "SKIPPED",
                     "successor block has no control successor", null));
                 return;
             }
@@ -2888,13 +2894,13 @@ public final class CpaFreeInsert {
                 T.setDef(0, ctrlOut); rewired = true;
             }
             if( !rewired ) {
-                rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
+                rec.frees.add(new FreePlacement(d, null, null, edgeText, "SKIPPED",
                     "successor's successor does not take s as ctrl", null));
                 return;
             }
             S = headOf(s); afterBlock = headOf(T);
         } else if( c instanceof ReturnNode && s instanceof CallEndNode ) {
-            // Cross-function edge (CEGAR crossFun): the callee returns,
+            // Cross-function edge (CEGAR callerFrontierSites): the callee returns,
             // the caller continues. The free goes at the start of the
             // caller's block after the call: ctrl is the CallEnd's
             // CProj0, and the call's successor takes the free's ctrl
@@ -2910,7 +2916,7 @@ public final class CpaFreeInsert {
             FreeNode chain = firstFreeAfter(fc);
             CFGNode T = succPastFrees(fc);
             if( T==null ) {
-                rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
+                rec.frees.add(new FreePlacement(d, null, null, edgeText, "SKIPPED",
                     "successor block has no control successor", null));
                 return;
             }
@@ -2928,7 +2934,7 @@ public final class CpaFreeInsert {
                 }
             }
             if( fieldPtr==null ) {
-                rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
+                rec.frees.add(new FreePlacement(d, null, null, edgeText, "SKIPPED",
                     "cross-function edge: no field of the returned object holds this site (needs field-load synthesis)", null));
                 return;
             }
@@ -2947,23 +2953,23 @@ public final class CpaFreeInsert {
                 T.setDef(0, ctrlOut); rewired = true;
             }
             if( !rewired ) {
-                rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
+                rec.frees.add(new FreePlacement(d, null, null, edgeText, "SKIPPED",
                     "successor's successor does not take s as ctrl", null));
                 return;
             }
             S = headOf(s); afterBlock = headOf(T);
             int nrew = rewireMem(M, memOut, S, free, keep);
-            rec.frees.add(new InsertedFree(d, free, fieldPtr, edgeText, "INSERTED",
+            rec.frees.add(new FreePlacement(d, free, fieldPtr, edgeText, "INSERTED",
                 "cross-function return edge; mem=#"+M._nid+" rewired "+nrew+" uses"
                 + (keep!=null ? "; field load #"+keep._nid+" synthesized" : ""), afterBlock));
             return;
         } else {
-            rec.frees.add(new InsertedFree(d, null, null, edgeText, "SKIPPED",
+            rec.frees.add(new FreePlacement(d, null, null, edgeText, "SKIPPED",
                 "successor ctrl input is not the edge source (s.in(0)#"+(s.nIns()>0 && s.in(0)!=null ? s.in(0)._nid : -1)+")", null));
             return;
         }
         int nrew = rewireMem(M, memOut, S, free, null);
-        rec.frees.add(new InsertedFree(d, free, ptr, edgeText, "INSERTED",
+        rec.frees.add(new FreePlacement(d, free, ptr, edgeText, "INSERTED",
             "mem=#"+M._nid+" rewired "+nrew+" uses", afterBlock));
     }
 
@@ -2971,10 +2977,10 @@ public final class CpaFreeInsert {
      *  {@code M}: the fallback for a value never used in its function
      *  (a dead allocation, or a dead call result). B's control successor
      *  takes the free's ctrl output. */
-    private void insertAtBlockEnd(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                                  CpaFree.Decision d, CFGNode B, Node M, Node ptr, String label) {
+    private void insertAtBlockEnd(SiteOutcome rec, PointsTo.Site site, NewNode nnn,
+                                  FirstNonUseAnalysis.SiteDecision d, CFGNode B, Node M, Node ptr, String label) {
         if( B==null ) {
-            rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+            rec.frees.add(new FreePlacement(d, null, null, label, "SKIPPED",
                 "no block for value", null));
             return;
         }
@@ -2993,7 +2999,7 @@ public final class CpaFreeInsert {
             if( chain!=null ) S0 = succPastFrees(freeCtrl);
         }
         if( S0==null ) {
-            rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+            rec.frees.add(new FreePlacement(d, null, null, label, "SKIPPED",
                 "block has no control successor", null));
             return;
         }
@@ -3017,7 +3023,7 @@ public final class CpaFreeInsert {
             succ = S0.uctrl();
             succCtrl = S0;
             if( succ==null ) {
-                rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+                rec.frees.add(new FreePlacement(d, null, null, label, "SKIPPED",
                     "successor block has no control successor", null));
                 return;
             }
@@ -3036,12 +3042,12 @@ public final class CpaFreeInsert {
             succ.setDef(0, ctrlOut); rewired = true;
         }
         if( !rewired ) {
-            rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+            rec.frees.add(new FreePlacement(d, null, null, label, "SKIPPED",
                 "successor ctrl input is not the block", null));
             return;
         }
         int nrew = rewireMem(M, memOut, headOf(succ), free, null);
-        rec.frees.add(new InsertedFree(d, free, ptr, label, "INSERTED",
+        rec.frees.add(new FreePlacement(d, free, ptr, label, "INSERTED",
             "unused value; mem=#"+M._nid+" rewired "+nrew+" uses", headOf(succ)));
     }
 
@@ -3065,7 +3071,7 @@ public final class CpaFreeInsert {
      *  operand, both available at the use's block by construction
      *  (the edge path failed exactly because its Phi-input pointer /
      *  edge mem were not available at the successor block). Gated by
-     *  CpaStmt.useReachableAfterStmt: no use of the site after the
+     *  GuardedUsesRemaining.usesRemainAfterStatement: no use of the site after the
      *  last use, in the block or reachable from its successors.
      *
      *  The free's ctrl is the block head (insertAtBlockEnd placement),
@@ -3083,9 +3089,9 @@ public final class CpaFreeInsert {
      *  for a Store but would be a use-after-free for a use of an
      *  aliasing value in the shared-free case. rewireMem handles the
      *  downstream mem, as for edge frees. */
-    private void insertAfterLastUse(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                                    CpaFree.Decision d, FunNode siteFun) {
-        CpaStmt st = _cpa.stmt();
+    private void insertAfterLastUse(SiteOutcome rec, PointsTo.Site site, NewNode nnn,
+                                    FirstNonUseAnalysis.SiteDecision d, FunNode siteFun) {
+        GuardedUsesRemaining st = _analysis.guardedUsesRemaining();
         if( st==null || siteFun==null ) return;
         List<CFGNode> blocks = new ArrayList<>(st.useBlocks(site));
         blocks.sort(Comparator.comparingInt(b -> b._nid));
@@ -3093,9 +3099,9 @@ public final class CpaFreeInsert {
         for( CFGNode head : blocks ) {
             if( funOf(head)!=siteFun ) continue;
             dbgBlocks++;
-            Node u = st.lastUseStmt(site, head);
+            Node u = st.lastUseStatement(site, head);
             if( u==null ) continue;
-            if( st.useReachableAfterStmt(site, head, u) ) { dbgGate++; continue; }
+            if( st.usesRemainAfterStatement(site, head, u) ) { dbgGate++; continue; }
             Node ptr = ptrForUseStmt(u, site);
             Node mem = st.memAfter(u);
             if( ptr==null || mem==null ) { dbgPtrMem++; continue; }
@@ -3114,13 +3120,13 @@ public final class CpaFreeInsert {
      *  the free sits at the block's end, after every in-block
      *  statement (including this site's last use, whenever it is),
      *  and no use of this site is reachable after the block. */
-    private void insertSharedAfterStmt(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                                       CpaFree.Decision d, CFGNode head, Node u, Node ptr, Node mem) {
+    private void insertSharedAfterStmt(SiteOutcome rec, PointsTo.Site site, NewNode nnn,
+                                       FirstNonUseAnalysis.SiteDecision d, CFGNode head, Node u, Node ptr, Node mem) {
         String key = "stmt@" + head._nid;
-        Map<String,InsertedFree> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
-        InsertedFree shared = byEdge.get(key);
+        Map<String,FreePlacement> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
+        FreePlacement shared = byEdge.get(key);
         if( shared!=null ) {
-            InsertedFree f = new InsertedFree(d, shared.free, ptr, shared.edge, "INSERTED",
+            FreePlacement f = new FreePlacement(d, shared.free, ptr, shared.edge, "INSERTED",
                 "shared statement free at block end (first inserted for this value)", shared.afterBlock);
             f.afterStmt = shared.afterStmt;
             rec.frees.add(f);
@@ -3129,7 +3135,7 @@ public final class CpaFreeInsert {
         int before = rec.frees.size();
         insertAfterStmt(rec, site, nnn, d, head, u, ptr, mem);
         if( rec.frees.size()>before ) {
-            InsertedFree added = rec.frees.get(rec.frees.size()-1);
+            FreePlacement added = rec.frees.get(rec.frees.size()-1);
             if( added.status.equals("INSERTED") ) byEdge.put(key, added);
         }
     }
@@ -3140,11 +3146,11 @@ public final class CpaFreeInsert {
      *  the free is created; chaining past an earlier free at the same
      *  point; placeable check; rewireMem downstream), but the mem is
      *  memAfter(u) and the pointer is u's pointer operand. */
-    private void insertAfterStmt(SiteRecord rec, PointsTo.Site site, NewNode nnn,
-                                 CpaFree.Decision d, CFGNode head, Node u, Node ptr, Node mem) {
+    private void insertAfterStmt(SiteOutcome rec, PointsTo.Site site, NewNode nnn,
+                                 FirstNonUseAnalysis.SiteDecision d, CFGNode head, Node u, Node ptr, Node mem) {
         String label = "stmt@" + head._nid;
         if( head==null ) {
-            rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+            rec.frees.add(new FreePlacement(d, null, null, label, "SKIPPED",
                 "no block for value", null));
             return;
         }
@@ -3159,7 +3165,7 @@ public final class CpaFreeInsert {
             if( chain!=null ) S0 = succPastFrees(freeCtrl);
         }
         if( S0==null ) {
-            rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+            rec.frees.add(new FreePlacement(d, null, null, label, "SKIPPED",
                 "block has no control successor", null));
             return;
         }
@@ -3172,7 +3178,7 @@ public final class CpaFreeInsert {
             succ = S0.uctrl();
             succCtrl = S0;
             if( succ==null ) {
-                rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+                rec.frees.add(new FreePlacement(d, null, null, label, "SKIPPED",
                     "successor block has no control successor", null));
                 return;
             }
@@ -3191,12 +3197,12 @@ public final class CpaFreeInsert {
             succ.setDef(0, ctrlOut); rewired = true;
         }
         if( !rewired ) {
-            rec.frees.add(new InsertedFree(d, null, null, label, "SKIPPED",
+            rec.frees.add(new FreePlacement(d, null, null, label, "SKIPPED",
                 "successor ctrl input is not the block", null));
             return;
         }
         int nrew = rewireMem(mem, memOut, headOf(succ), free, null);
-        InsertedFree f = new InsertedFree(d, free, ptr, label, "INSERTED",
+        FreePlacement f = new FreePlacement(d, free, ptr, label, "INSERTED",
             "free after last use "+u.getClass().getSimpleName()+"#"+u._nid
             + "; mem=#"+mem._nid+" rewired "+nrew+" uses", headOf(succ));
         f.afterStmt = u;
@@ -3205,21 +3211,21 @@ public final class CpaFreeInsert {
 
     // ---- totality checker --------------------------------------------
 
-    private TotalityResult checkTotality() {
+    private TotalityVerdict checkEveryAllocationFreed() {
         // Rebuild the CFG over the transformed graph.
         _all.clear(); _cfg.clear(); _byNid.clear();
         collect();
         _succ.clear(); _pred.clear();
         buildCFG();
-        TotalityResult t = new TotalityResult();
-        Map<CFGNode,Set<PointsTo.Site>> may = _cpa.mayUse();
-        // Guarded may-use (CpaFree's CpaStmt fixpoint, pre-insertion):
+        TotalityVerdict t = new TotalityVerdict();
+        Map<CFGNode,Set<PointsTo.Site>> may = _analysis.usesMayRemainByBlock();
+        // Guarded may-use (FirstNonUseAnalysis's GuardedUsesRemaining fixpoint, pre-insertion):
         // rule (2) reads it where available, since frees are now
         // placed via the guarded frontier. Falls back per-block to
         // plain may-use when a block is absent (it never is for
         // original blocks; the fallback is belt-and-braces).
-        Map<CFGNode,Set<PointsTo.Site>> gmay = _cpa.guardedMayUse();
-        for( SiteRecord rec : _sites ) {
+        Map<CFGNode,Set<PointsTo.Site>> gmay = _analysis.usesMayRemainUnderGuardsByBlock();
+        for( SiteOutcome rec : _sites ) {
             String label = "new#"+rec.decision.site._nid;
             NewNode nnn = (NewNode)rec.decision.site;
             CFGNode allocBlock = cfgOf(nnn);
@@ -3236,11 +3242,11 @@ public final class CpaFreeInsert {
             }
             // Factory-returned site: checked per call-result value, not
             // from the allocation (the factory Return is a transfer).
-            if( rec.factoryReturned ) { checkFactorySite(rec, t, label); continue; }
+            if( rec.factoryReturned ) { checkReturnedSiteTotality(rec, t, label); continue; }
             // Covering events for this site.
             Set<CFGNode> freeBlocks = new HashSet<>();
             List<FreeNode> frees = new ArrayList<>();
-            for( InsertedFree f : rec.frees ) {
+            for( FreePlacement f : rec.frees ) {
                 if( f.status.equals("INSERTED") && f.free!=null ) {
                     frees.add(f.free);
                     freeBlocks.add(headOf(cfgOf(f.free)));
@@ -3271,7 +3277,7 @@ public final class CpaFreeInsert {
             // function from which the site may still be used is a
             // transfer into the callers, not an exit.
             String leak = coverageLeak(allocBlock, freeBlocks, reclaimBlocks, rec.site, may,
-                _refs.crossFun.contains(nnn._nid));
+                _splits.callerFrontierSites.contains(nnn._nid));
             if( leak!=null ) {
                 if( "UNSUPPORTED".equals(rec.status) || "FREE_AT_DEL".equals(rec.status) || "SKIPPED".equals(rec.status) ) {
                     t.perSite.put(label, "LEAK ("+rec.status+"; "+leak+")");
@@ -3297,8 +3303,8 @@ public final class CpaFreeInsert {
             // death, so the rule is stated per abstract site and would
             // false-positive on them.
             boolean badUse = false;
-            for( InsertedFree f : rec.frees ) {
-                if( !f.status.equals("INSERTED") || f.oldInstance ) continue;
+            for( FreePlacement f : rec.frees ) {
+                if( !f.status.equals("INSERTED") || f.abandonmentOldInstance ) continue;
                 if( f.afterBlock!=null && rec.site!=null ) {
                     Set<PointsTo.Site> mayAt = (gmay!=null && gmay.containsKey(f.afterBlock))
                         ? gmay.get(f.afterBlock)
@@ -3313,7 +3319,7 @@ public final class CpaFreeInsert {
             if( badUse ) continue;
             // (2b) Statement-free audit: for a free placed after a
             // last-use statement, re-run the insertion gate from the
-            // pre-insertion CpaStmt order: the site's last use in the
+            // pre-insertion GuardedUsesRemaining order: the site's last use in the
             // free's block must have no use after it (in the block or
             // reachable from its successors). The free sits at the
             // block's end, after every in-block statement, so in-block
@@ -3321,14 +3327,14 @@ public final class CpaFreeInsert {
             // itself -- including the shared-free case, where the
             // recorded afterStmt is the owner's last use, not this
             // site's, hence the recomputation per site.
-            if( _cpa.stmt()!=null ) {
+            if( _analysis.guardedUsesRemaining()!=null ) {
                 boolean badStmt = false;
-                for( InsertedFree f : rec.frees ) {
+                for( FreePlacement f : rec.frees ) {
                     if( !f.status.equals("INSERTED") || f.afterStmt==null ) continue;
                     CFGNode hb = cfgOf(f.afterStmt);
                     if( hb==null ) continue;
-                    Node last = _cpa.stmt().lastUseStmt(rec.site, hb);
-                    if( last!=null && _cpa.stmt().useReachableAfterStmt(rec.site, hb, last) ) {
+                    Node last = _analysis.guardedUsesRemaining().lastUseStatement(rec.site, hb);
+                    if( last!=null && _analysis.guardedUsesRemaining().usesRemainAfterStatement(rec.site, hb, last) ) {
                         t.fail(label, "FREE-BEFORE-USE (stmt): use of this site reachable after last use "
                             + last.getClass().getSimpleName()+"#"+last._nid+" in block #"+hb._nid
                             + " (free after "+f.afterStmt.getClass().getSimpleName()+"#"+f.afterStmt._nid+")");
@@ -3345,9 +3351,9 @@ public final class CpaFreeInsert {
             // instance than the MR free that follows it, so reaching
             // the MR free from an OLD free's after-block is not a
             // double free (the per-instance argument lives in
-            // insertOldFree's guard, not here).
-            for( InsertedFree f : rec.frees ) {
-                if( !f.status.equals("INSERTED") || f.free==null || f.afterBlock==null || f.oldInstance ) continue;
+            // insertAbandonmentFreeOldInstance's guard, not here).
+            for( FreePlacement f : rec.frees ) {
+                if( !f.status.equals("INSERTED") || f.free==null || f.afterBlock==null || f.abandonmentOldInstance ) continue;
                 if( doubleFreeReachable(f.afterBlock, allocBlock, freeBlocks, nnn) ) {
                     t.fail(label, "DOUBLE-FREE: second free of this site reachable after free at edge "+f.edge+" without a fresh allocation");
                     break;
@@ -3372,7 +3378,7 @@ public final class CpaFreeInsert {
      *  chain, e.g. a recursive factory, would still slip past this
      *  guard; that case is not present in TicTacToe/sys and is called
      *  out in the port notes.) */
-    private void checkFactorySite(SiteRecord rec, TotalityResult t, String label) {
+    private void checkReturnedSiteTotality(SiteOutcome rec, TotalityVerdict t, String label) {
         List<Node> transferred = new ArrayList<>();
         for( Node v : rec.callResultValues ) {
             CFGNode defBlock = cfgOf(v);
@@ -3382,8 +3388,8 @@ public final class CpaFreeInsert {
                 return;
             }
             Set<CFGNode> vFreeBlocks = new HashSet<>();
-            List<InsertedFree> vFrees = new ArrayList<>();
-            for( InsertedFree f : rec.frees ) {
+            List<FreePlacement> vFrees = new ArrayList<>();
+            for( FreePlacement f : rec.frees ) {
                 if( f.status.equals("INSERTED") && f.free!=null && f.ptr==v ) {
                     vFrees.add(f);
                     vFreeBlocks.add(headOf(cfgOf(f.free)));
@@ -3404,8 +3410,8 @@ public final class CpaFreeInsert {
                     + (leakBlock2 instanceof ReturnNode ? "Return#"+leakBlock2._nid : leakBlock2.getClass().getSimpleName()+"#"+leakBlock2._nid) + ")");
                 return;
             }
-            Map<CFGNode,Boolean> vmay = mayUseForValue(v, null);
-            for( InsertedFree f : vFrees ) {
+            Map<CFGNode,Boolean> vmay = usesMayRemainForValue(v, null);
+            for( FreePlacement f : vFrees ) {
                 if( f.afterBlock!=null && vmay.getOrDefault(f.afterBlock, false) ) {
                     // Name the use(s) reachable from the free's after-block.
                     StringBuilder ub = new StringBuilder();
@@ -3427,7 +3433,7 @@ public final class CpaFreeInsert {
                     return;
                 }
             }
-            for( InsertedFree f : vFrees ) {
+            for( FreePlacement f : vFrees ) {
                 if( f.afterBlock!=null && doubleFreeReachable(f.afterBlock, defBlock, vFreeBlocks, (NewNode)rec.decision.site) ) {
                     t.fail(label, "DOUBLE-FREE: value #"+v._nid+" freed twice after edge "+f.edge);
                     return;
@@ -3466,7 +3472,7 @@ public final class CpaFreeInsert {
     }
 
     /** Same, with the CEGAR cross-function transfer rule: when
-     *  `crossFun` is true, a Return of the allocating function from
+     *  `callerFrontierSites` is true, a Return of the allocating function from
      *  which the site may still be used (`may`) is a TRANSFER, not an
      *  exit -- the object outlives the function, so the search
      *  continues into the callers (via Return->CallEnd edges) instead
@@ -3479,7 +3485,7 @@ public final class CpaFreeInsert {
      *  called out in the port notes rather than fixed here. */
     private List<CFGNode> coverageLeakNodes(CFGNode allocBlock, Set<CFGNode> freeBlocks,
                                             Set<CFGNode> reclaimBlocks, PointsTo.Site site,
-                                            Map<CFGNode,Set<PointsTo.Site>> may, boolean crossFun) {
+                                            Map<CFGNode,Set<PointsTo.Site>> may, boolean callerFrontierSites) {
         FunNode fun = funOf(allocBlock);
         Set<CFGNode> seen = new HashSet<>();
         List<CFGNode> leaks = new ArrayList<>();
@@ -3490,7 +3496,7 @@ public final class CpaFreeInsert {
             if( !seen.add(b) ) continue;
             if( freeBlocks.contains(b) || reclaimBlocks.contains(b) ) continue; // covered here
             if( b instanceof ReturnNode && funOf(b)==fun ) {
-                if( crossFun && site!=null && may!=null
+                if( callerFrontierSites && site!=null && may!=null
                     && may.getOrDefault(b, Set.of()).contains(site) ) {
                     // Transfer: continue into the callers.
                     for( CFGNode s : _succ.getOrDefault(b, List.of()) ) work.add(s);
@@ -3522,8 +3528,8 @@ public final class CpaFreeInsert {
      *  coverageLeakNodes). */
     private String coverageLeak(CFGNode allocBlock, Set<CFGNode> freeBlocks,
                                 Set<CFGNode> reclaimBlocks, PointsTo.Site site,
-                                Map<CFGNode,Set<PointsTo.Site>> may, boolean crossFun) {
-        List<CFGNode> leaks = coverageLeakNodes(allocBlock, freeBlocks, reclaimBlocks, site, may, crossFun);
+                                Map<CFGNode,Set<PointsTo.Site>> may, boolean callerFrontierSites) {
+        List<CFGNode> leaks = coverageLeakNodes(allocBlock, freeBlocks, reclaimBlocks, site, may, callerFrontierSites);
         CFGNode b = leaks.isEmpty() ? null : leaks.get(0);
         return b==null ? null : (b instanceof ReturnNode ? "Return#"+b._nid : b.getClass().getSimpleName()+"#"+b._nid);
     }
@@ -3559,9 +3565,9 @@ public final class CpaFreeInsert {
      *  site nid comes from the per-site verdict label ("new#N"); the
      *  detail carries the per-edge notes (for NO_MEM) or the failure
      *  message. */
-    private static List<Counterexample> extractCounterexamples(RunResult r) {
+    private static List<Counterexample> counterexamplesFromFailures(RunResult r) {
         List<Counterexample> out = new ArrayList<>();
-        for( SiteRecord s : r.sites ) {
+        for( SiteOutcome s : r.sites ) {
             String label = "new#"+s.decision.site._nid;
             String verdict = r.totality.perSite.get(label);
             if( verdict==null || verdict.startsWith("TOTAL") || verdict.startsWith("UNCHECKED") ) continue;
@@ -3590,7 +3596,7 @@ public final class CpaFreeInsert {
             // For NO_MEM, carry the failing edges so the loop can
             // refine exactly those (siteNid:edgeText keys).
             if( kind.equals("NO_MEM") ) {
-                for( InsertedFree f : s.frees ) {
+                for( FreePlacement f : s.frees ) {
                     if( f.status.equals("SKIPPED") && f.detail!=null
                         && f.detail.contains("no mem value found at edge") )
                         out.add(new Counterexample(s.decision.site._nid, "NO_MEM", f.edge));
@@ -3601,7 +3607,7 @@ public final class CpaFreeInsert {
         }
         // Factory-value failures: the site-level verdict may be a
         // call-result LEAK / FREE-BEFORE-USE naming a value; the
-        // refinement for those is valueCrossFun on the value nid.
+        // refinement for those is returnedValueFrontierSites on the value nid.
         // They surface in the site verdict detail as "value #N".
         for( Counterexample c : new ArrayList<>(out) ) {
             if( (c.kind().equals("FREE_BEFORE_USE") || c.kind().equals("LEAK"))
@@ -3622,33 +3628,33 @@ public final class CpaFreeInsert {
      *  refinements to ADD (the caller accumulates them); empty means
      *  no refinement applies to any remaining failure and the loop
      *  stops. */
-    private static Refinements selectRefinements(List<Counterexample> cexs) {
-        Refinements refs = new Refinements();
+    private static StateSplits selectStateSplits(List<Counterexample> cexs) {
+        StateSplits splits = new StateSplits();
         for( Counterexample c : cexs ) {
             switch( c.kind() ) {
-            case "NO_FRONTIER", "LEAK" -> refs.crossFun.add(c.siteNid());
-            case "NO_MEM" -> refs.memEdges.add(c.siteNid() + ":" + c.detail());
-            case "LOOP_INSTANCE" -> refs.oldFree.add(c.siteNid());
-            case "NOT_PLACEABLE" -> refs.crossFun.add(c.siteNid());
-            case "VALUE_FREE_BEFORE_USE", "VALUE_LEAK" -> refs.valueCrossFun.add(c.siteNid());
+            case "NO_FRONTIER", "LEAK" -> splits.callerFrontierSites.add(c.siteNid());
+            case "NO_MEM" -> splits.edgeMemorySplits.add(c.siteNid() + ":" + c.detail());
+            case "LOOP_INSTANCE" -> splits.abandonmentOldInstanceSites.add(c.siteNid());
+            case "NOT_PLACEABLE" -> splits.callerFrontierSites.add(c.siteNid());
+            case "VALUE_FREE_BEFORE_USE", "VALUE_LEAK" -> splits.returnedValueFrontierSites.add(c.siteNid());
             case "FREE_BEFORE_USE" -> {
                 // A site-level free-before-use with no value in the
                 // detail: the free sits on a frontier edge in the
                 // wrong function -- cross-function placement may put
                 // it where the value actually dies.
-                refs.crossFun.add(c.siteNid());
+                splits.callerFrontierSites.add(c.siteNid());
             }
             default -> { /* DOUBLE_FREE, RETAINED, OTHER: no targeted refinement.
                             RETAINED in particular must never be refined into a
                             free -- only a non-retention proof could do that. */ }
             }
         }
-        return refs;
+        return splits;
     }
 
-    /** Edge-targeted refinements for a run's ambiguity enumeration:
+    /** Edge-targeted refinements for a run's frontierClassification enumeration:
      *  a refinable PHI_DISAGREE edge (pure join Phi, per the
-     *  detector) becomes a phiJoin key for the next iteration. Other
+     *  detector) becomes a phiJoinSites key for the next iteration. Other
      *  causes need no knob: NO_MEM_IF is always-on (the
      *  predecessor-walk mem, not a refinement); GUARD measured zero
      *  on every program tried, so no literal-split code exists (if it
@@ -3656,62 +3662,62 @@ public final class CpaFreeInsert {
      *  distinguishing If dominates the edge, else UNREFINABLE);
      *  LOOP_CARRIED / FIELD_LOAD / CTRL_SHAPE are unrefinable by
      *  edge splitting and counted only -- LOOP_CARRIED keeps the
-     *  existing OLD-instance path via selectRefinements. */
-    private static Refinements selectEdgeRefinements(RunResult r) {
-        Refinements refs = new Refinements();
-        if( r.ambiguity!=null )
-            for( CpaEdgeAmbiguity.AmbiguousEdge e : r.ambiguity.edges() )
-                if( e.cause()==CpaEdgeAmbiguity.Cause.PHI_DISAGREE && e.refinable() )
-                    refs.phiJoin.add(e.siteNid() + ":" + e.edge());
-        return refs;
+     *  existing OLD-instance path via selectStateSplits. */
+    private static StateSplits selectEdgeStateSplits(RunResult r) {
+        StateSplits splits = new StateSplits();
+        if( r.frontierClassification!=null )
+            for( FrontierClassification.UnresolvedFrontierEdge e : r.frontierClassification.edges() )
+                if( e.cause()==FrontierClassification.UnresolvedCause.PHI_DISAGREE && e.refinable() )
+                    splits.phiJoinSites.add(e.siteNid() + ":" + e.edge());
+        return splits;
     }
 
     /** Phi-predicate refinements for a run: the candidate sites
      *  (discovered predicate + a SKIPPED frontier edge classifying
-     *  NOT_USE under it) become phiPred keys for the next iteration,
+     *  ZERO_USES_REMAIN under it) become freePredicateSites keys for the next iteration,
      *  enabling the downstream-consumer mem lookup (memAtEdge case 5)
      *  on those sites' edges. No graph work here -- classification
-     *  happened inside the pass (discoverPhiPredicates), where the
+     *  happened inside the pass (synthesizeFreePredicates), where the
      *  CFG views are live. */
-    private static Refinements selectPhiPred(RunResult r) {
-        Refinements refs = new Refinements();
-        refs.phiPred.addAll(r.phiPredCandidates);
-        return refs;
+    private static StateSplits selectFreePredicateSplits(RunResult r) {
+        StateSplits splits = new StateSplits();
+        splits.freePredicateSites.addAll(r.freePredicateCandidates);
+        return splits;
     }
 
     /** One CEGAR run: a fresh CodeGen per iteration (so node ids are
      *  stable and refinements keyed by nid stay valid), analysis +
      *  insertion + totality each time, refining on the failures (and,
-     *  since edge-CEGAR, on the ambiguity enumeration: refinable
-     *  PHI_DISAGREE edges become phiJoin keys via
-     *  selectEdgeRefinements). Returns the LAST iteration's result
+     *  since edge-CEGAR, on the frontierClassification enumeration: refinable
+     *  PHI_DISAGREE edges become phiJoinSites keys via
+     *  selectEdgeStateSplits). Returns the LAST iteration's result
      *  (with its iteration index and counterexample list attached). */
-    private static RunResult runCegar(String src, long arg, String sysdir, int mode, boolean graph) throws Exception {
-        Refinements acc = new Refinements();
+    private static RunResult refineStatesUntilFrontierExact(String src, long arg, String sysdir, int mode, boolean graph) throws Exception {
+        StateSplits acc = new StateSplits();
         RunResult last = null;
         for( int iter=0; iter<MAX_CEGAR_ITERS; iter++ ) {
             RunResult r = runOnePass(src, arg, sysdir, mode, acc, iter, graph);
-            r.refs = acc;
+            r.splits = acc;
             last = r;
             if( r.totality.ok ) {
                 System.out.println("CEGAR mode " + mode + ": totality ok after " + (iter+1)
                     + " iteration(s); refinements: " + acc);
                 break;
             }
-            List<Counterexample> cexs = extractCounterexamples(r);
+            List<Counterexample> cexs = counterexamplesFromFailures(r);
             r.counterexamples = cexs;
-            Refinements fresh = selectRefinements(cexs);
-            Refinements edgeFresh = selectEdgeRefinements(r);
-            Refinements phiFresh = selectPhiPred(r);
+            StateSplits fresh = selectStateSplits(cexs);
+            StateSplits edgeFresh = selectEdgeStateSplits(r);
+            StateSplits phiFresh = selectFreePredicateSplits(r);
             boolean added = acc.addAll(fresh);
             added |= acc.addAll(edgeFresh);
             added |= acc.addAll(phiFresh);
             System.out.println("CEGAR mode " + mode + " iteration " + (iter+1) + ": totality false, "
                 + cexs.size() + " counterexample(s), fresh refinements: " + added + " " + fresh
                 + " edge: " + edgeFresh + " phiPred: " + phiFresh);
-            if( r.ambiguity!=null ) System.out.println("  " + r.ambiguity.summary());
-            if( r.phiJoinSummary!=null ) System.out.println("  " + r.phiJoinSummary);
-            if( r.phiPredSummary!=null ) System.out.println("  " + r.phiPredSummary);
+            if( r.frontierClassification!=null ) System.out.println("  " + r.frontierClassification.summary());
+            if( r.phiJoinPlanSummary!=null ) System.out.println("  " + r.phiJoinPlanSummary);
+            if( r.freePredicateSummary!=null ) System.out.println("  " + r.freePredicateSummary);
             if( !added ) {
                 System.out.println("CEGAR mode " + mode + ": no refinement applies to the remaining "
                     + cexs.size() + " failure(s); stopping.");
@@ -3725,7 +3731,7 @@ public final class CpaFreeInsert {
      *  Like runOne but without the TypeCheck/Eval2 tail (that runs
      *  once, on the final iteration's graph, in runOne). */
     private static RunResult runOnePass(String src, long arg, String sysdir, int mode,
-                                        Refinements refs, int iteration, boolean graph) throws Exception {
+                                        StateSplits splits, int iteration, boolean graph) throws Exception {
         CodeGen code;
         if( sysdir!=null ) {
             code = new CodeGen(sysdir, "/tmp/cpa-out", null, "Main", src, 123, true, TypeInteger.BOT);
@@ -3734,7 +3740,7 @@ public final class CpaFreeInsert {
         }
         code.driver(CodeGen.Phase.Allocation);
         if( !code._allocation._pointsTo.verify() ) System.err.println("WARNING: PointsTo did not verify");
-        RunResult r = run(code, mode, refs, graph);
+        RunResult r = run(code, mode, splits, graph);
         r.cegarIteration = iteration;
         r.code = code;
         return r;
@@ -3744,7 +3750,7 @@ public final class CpaFreeInsert {
 
     public static void main(String[] args) throws Exception {
         if( args.length < 1 ) {
-            System.err.println("usage: CpaFreeInsert <program.smp> [arg] [sysdir] [mode: 1|2|both] [nocegar] [graph] [c]");
+            System.err.println("usage: FreeInsertion <program.smp> [arg] [sysdir] [mode: 1|2|both] [nocegar] [graph] [c]");
             System.exit(2);
         }
         // Flags `graph`, `c` and `nocegar` may appear anywhere after the
@@ -3813,7 +3819,7 @@ public final class CpaFreeInsert {
         String infix = bothModes ? "-mode" + r.mode : "";
         Path dir = p.getParent()!=null ? p.getParent() : Path.of(".");
         for( String when : new String[]{"before", "after"} ) {
-            CpaGraphDot.Capture c = when.equals("before") ? r.graphBefore : r.graphAfter;
+            BeforeAfterGraph.Capture c = when.equals("before") ? r.graphBefore : r.graphAfter;
             Path dot = dir.resolve(name + infix + "-" + when + ".dot");
             Path svg = dir.resolve(name + infix + "-" + when + ".svg");
             Files.writeString(dot, c.toDot());
@@ -3851,7 +3857,7 @@ public final class CpaFreeInsert {
         String infix = bothModes ? "-mode" + r.mode : "";
         Path dir = p.getParent()!=null ? p.getParent() : Path.of(".");
         for( String when : new String[]{"before", "after"} ) {
-            CpaCListing.Capture c = when.equals("before") ? r.cBefore : r.cAfter;
+            BeforeAfterCListing.Capture c = when.equals("before") ? r.cBefore : r.cAfter;
             Path out = dir.resolve(name + infix + "-" + when + ".c");
             Files.writeString(out, c.text);
             System.out.println("c listing mode " + r.mode + " " + when + ": " + out
@@ -3867,7 +3873,7 @@ public final class CpaFreeInsert {
         }
     }
 
-    /** Public entry for tests (CpaFreeTest): one mode end to end on a
+    /** Public entry for tests (FirstNonUseTest): one mode end to end on a
      *  source string -- CEGAR loop, insertion, totality, Eval2, and
      *  the scheduled-order check -- exactly as the driver runs it,
      *  minus graph/C-listing output. sysdir null for no stdlib, else
@@ -3891,7 +3897,7 @@ public final class CpaFreeInsert {
         // cross-reference. On scheduling failure, fall back to a
         // fresh Allocation-phase graph and unscheduled order, and
         // say so in the listing header.
-        CpaCListing.Capture cBefore = clisting
+        BeforeAfterCListing.Capture cBefore = clisting
             ? captureBeforeListing(src, sysdir, mode) : null;
         // CEGAR loop (default): iterate analysis+insertion+totality on
         // fresh graphs, refining on the failures. The final iteration's
@@ -3901,7 +3907,7 @@ public final class CpaFreeInsert {
         CodeGen code;
         RunResult r;
         if( cegar ) {
-            r = runCegar(src, arg, sysdir, mode, graph);
+            r = refineStatesUntilFrontierExact(src, arg, sysdir, mode, graph);
             code = r.code;
         } else {
             if( sysdir!=null ) {
@@ -3911,37 +3917,37 @@ public final class CpaFreeInsert {
             }
             code.driver(CodeGen.Phase.Allocation);
             if( !code._allocation._pointsTo.verify() ) System.err.println("WARNING: PointsTo did not verify");
-            r = run(code, mode, new Refinements(), graph);
+            r = run(code, mode, new StateSplits(), graph);
             r.code = code;
         }
         System.out.println("\n== mode " + mode + (mode==MODE_HEAP_FREE ? " (heap + free)" : " (stack/region refinement)") + " ==");
         System.out.println("site           type             decision         region       uses frontier | reason");
-        for( CpaFree.Decision d : r.decisions ) System.out.println(d);
+        for( FirstNonUseAnalysis.SiteDecision d : r.decisions ) System.out.println(d);
         if( r.decisions.isEmpty() ) System.out.println("(no NewNode allocation sites)");
-        for( SiteRecord s : r.sites ) {
+        for( SiteOutcome s : r.sites ) {
             System.out.println("  " + s.decision.site._nid + " " + s.status
                 + (s.reclamationNote!=null ? " -- " + s.reclamationNote : ""));
-            for( InsertedFree f : s.frees ) System.out.println("    " + f);
+            for( FreePlacement f : s.frees ) System.out.println("    " + f);
         }
         System.out.println("FreeNodes in graph: " + r.freeCount
             + " | heap+free sites: " + r.heapSites + " | refined: " + r.refinedSites
             + " | unsupported: " + r.unsupportedSites + " | skipped: " + r.skippedSites
             + " | transferred: " + r.transferredSites + " | retained: " + r.retainedSites
             + " | If-mem walk unblocked: " + r.memWalkUnblocked + " edge mem(s)");
-        if( r.ambiguity!=null ) {
-            System.out.println(r.ambiguity.summary());
-            if( r.phiJoinSummary!=null ) System.out.println(r.phiJoinSummary);
-            if( r.phiPredSummary!=null ) System.out.println(r.phiPredSummary);
+        if( r.frontierClassification!=null ) {
+            System.out.println(r.frontierClassification.summary());
+            if( r.phiJoinPlanSummary!=null ) System.out.println(r.phiJoinPlanSummary);
+            if( r.freePredicateSummary!=null ) System.out.println(r.freePredicateSummary);
             int shown = 0;
-            for( CpaEdgeAmbiguity.AmbiguousEdge e : r.ambiguity.edges() ) {
+            for( FrontierClassification.UnresolvedFrontierEdge e : r.frontierClassification.edges() ) {
                 if( shown>=60 ) break;
                 System.out.println("  AMBIG " + e);
                 shown++;
             }
-            if( r.ambiguity.edges().size()>shown )
-                System.out.println("  ... and " + (r.ambiguity.edges().size()-shown) + " more ambiguous edges");
+            if( r.frontierClassification.edges().size()>shown )
+                System.out.println("  ... and " + (r.frontierClassification.edges().size()-shown) + " more ambiguous edges");
             Map<String,Integer> hist = new TreeMap<>();
-            for( CpaEdgeAmbiguity.AmbiguousEdge e : r.ambiguity.edges() )
+            for( FrontierClassification.UnresolvedFrontierEdge e : r.frontierClassification.edges() )
                 hist.merge(e.cause() + " :: " + e.datum(), 1, Integer::sum);
             List<Map.Entry<String,Integer>> top = new ArrayList<>(hist.entrySet());
             top.sort((a, b) -> b.getValue() - a.getValue());
@@ -3963,7 +3969,7 @@ public final class CpaFreeInsert {
             t0 = System.currentTimeMillis();
             r.evalResult = Eval2.eval(code, arg);
             long tEval = System.currentTimeMillis()-t0;
-            if( CpaFree.Stats.on() )
+            if( FirstNonUseAnalysis.Stats.on() )
                 System.err.println("INSERT_STATS mode=" + mode + " ms typeCheck=" + tTC + " eval2=" + tEval);
             System.out.println("Eval2(arg=" + arg + ") = " + r.evalResult);
         } catch( UnsupportedOperationException e ) {
@@ -3977,7 +3983,7 @@ public final class CpaFreeInsert {
         // Scheduled-order check + C listing, after: schedule the
         // transformed graph only now, after totality and Eval2, so
         // scheduling cannot perturb any decision, count, or the
-        // Eval2 result. The check (CpaSchedCheck) runs whether or
+        // Eval2 result. The check (ScheduledOrderCheck) runs whether or
         // not the listing was requested: a use scheduling after
         // its site's free, on a path through the free, is a
         // use-after-free the graph-level totality checker cannot
@@ -3989,7 +3995,7 @@ public final class CpaFreeInsert {
         Throwable schedFail = null;
         try {
             code.driver(CodeGen.Phase.LocalSched);
-            r.schedViolations = CpaSchedCheck.check(code, r.sites, r.useNodes);
+            r.schedViolations = ScheduledOrderCheck.check(code, r.sites, r.useNodes);
         } catch( Throwable t ) {
             schedFail = t;
             r.schedCheckNote = "scheduling transformed graph failed (" + t + ")";
@@ -4011,7 +4017,7 @@ public final class CpaFreeInsert {
         if( clisting ) {
             r.cBefore = cBefore;
             r.cAfter = schedFail==null
-                ? CpaCListing.captureScheduled(code,
+                ? BeforeAfterCListing.captureScheduled(code,
                     "after free insertion (mode " + mode + ")")
                 : captureAfterListing(src, sysdir, mode, r, code, schedFail);
         }
@@ -4024,16 +4030,16 @@ public final class CpaFreeInsert {
             : new CodeGen(src);
     }
 
-    private static CpaCListing.Capture captureBeforeListing(String src, String sysdir, int mode) {
+    private static BeforeAfterCListing.Capture captureBeforeListing(String src, String sysdir, int mode) {
         String title = "before free insertion (mode " + mode + ")";
         try {
             CodeGen fresh = freshCodeGen(src, sysdir);
             fresh.driver(CodeGen.Phase.LocalSched);
-            return CpaCListing.captureScheduled(fresh, title);
+            return BeforeAfterCListing.captureScheduled(fresh, title);
         } catch( Throwable t ) {
             CodeGen fresh = freshCodeGen(src, sysdir);
             fresh.driver(CodeGen.Phase.Allocation);
-            return CpaCListing.capture(fresh, title,
+            return BeforeAfterCListing.capture(fresh, title,
                 "scheduling failed (" + t + "); FALLBACK unscheduled order");
         }
     }
@@ -4042,19 +4048,19 @@ public final class CpaFreeInsert {
      *  graph threw (the caller already tried, for the
      *  scheduled-order check): re-run insertion on a fresh CodeGen
      *  under the final refinements, rendered unscheduled. */
-    private static CpaCListing.Capture captureAfterListing(String src, String sysdir,
+    private static BeforeAfterCListing.Capture captureAfterListing(String src, String sysdir,
                                                            int mode, RunResult r, CodeGen code,
                                                            Throwable schedFail) {
         String title = "after free insertion (mode " + mode + ")";
         try {
             CodeGen fresh = freshCodeGen(src, sysdir);
             fresh.driver(CodeGen.Phase.Allocation);
-            run(fresh, mode, r.refs, false);
-            return CpaCListing.capture(fresh, title,
+            run(fresh, mode, r.splits, false);
+            return BeforeAfterCListing.capture(fresh, title,
                 "scheduling transformed graph failed (" + schedFail
                 + "); FALLBACK unscheduled order, insertion re-run on fresh graph");
         } catch( Throwable t2 ) {
-            return CpaCListing.capture(code, title,
+            return BeforeAfterCListing.capture(code, title,
                 "scheduling failed (" + schedFail + ") and fallback re-run failed (" + t2
                 + "); FALLBACK unscheduled order on transformed graph");
         }

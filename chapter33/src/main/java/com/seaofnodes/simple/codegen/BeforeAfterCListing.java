@@ -6,10 +6,15 @@ import com.seaofnodes.simple.type.*;
 import com.seaofnodes.simple.util.SB;
 import java.util.*;
 
-/** C-style listing output for the CpaFreeInsert driver (`c` flag):
+/** C-style listing output for the FreeInsertion driver (`c` flag):
+ *
+ *  Theory role: presentation only, in scheduled order.  The
+ *  listing is where a free landing before its last use is visible
+ *  to a human reader; it caught the scheduling bug the graph
+ *  checker could not see.
  *  the Sea-of-Nodes graph rendered as readable pseudo-C, so where
  *  the inserted {@code free()} calls land is obvious at a glance.
- *  The DOT graphs (CpaGraphDot) proved hard to read for this; a
+ *  The DOT graphs (BeforeAfterGraph) proved hard to read for this; a
  *  listing is linear, like the source.
  *
  *  <h2>Shape</h2>
@@ -32,7 +37,7 @@ import java.util.*;
  *  within-block schedule) -- the ground truth for where a
  *  FreeNode lands. Only if scheduling fails does it fall back to
  *  node-id block order and dependency-ordered statements (the
- *  CpaStmt-style approximation), and the listing header says so.
+ *  GuardedUsesRemaining-style approximation), and the listing header says so.
  *  Statements are the block's mem/data-effecting nodes (New, Free,
  *  Call, Load, Store). Pure expressions (arithmetic, comparisons,
  *  casts) are inlined. Values that need a name get one: parameters
@@ -78,7 +83,7 @@ import java.util.*;
  *  was checked and not used for expressions: it delegates to
  *  each node's {@code _print1} IR fragment (repeats by name, no
  *  C field syntax).</p> */
-public final class CpaCListing {
+public final class BeforeAfterCListing {
 
     /** Above this many nodes, print only alloc/free functions. */
     static final int PARTIAL_THRESHOLD = 800;
@@ -234,7 +239,7 @@ public final class CpaCListing {
         /** Block head a statement executes in: its control input's
          *  head, else (loads pinned only by a guard/mem) the first
          *  CFG node reachable through its inputs. Bounded BFS,
-         *  mirroring CpaFreeInsert.cfgOf. */
+         *  mirroring FreeInsertion.cfgOf. */
         private CFGNode blockOf(Node n) {
             if( n instanceof PhiNode phi )
                 return phi.in(0) instanceof CFGNode c ? headOf(c) : null;

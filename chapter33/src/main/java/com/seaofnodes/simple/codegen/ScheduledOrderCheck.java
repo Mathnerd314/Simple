@@ -4,6 +4,10 @@ import com.seaofnodes.simple.node.*;
 import java.util.*;
 
 /**
+ *
+ *  Theory role: audits that scheduling did not move a use across
+ *  the zero-&gt;freed transition.  The frontier proof is about graph
+ *  edges; this check is about the order code actually runs in.
  * Scheduled-order check for inserted frees.
  *
  * <p>The graph-level totality checker reasons about frontier edges:
@@ -38,17 +42,17 @@ import java.util.*;
  * mutates the IR and so can only run once, after Eval2, on the
  * final iteration's graph.
  */
-public final class CpaSchedCheck {
+public final class ScheduledOrderCheck {
 
     /** One violation, in display form. */
     public record Violation(String text) {}
 
-    private CpaSchedCheck() {}
+    private ScheduledOrderCheck() {}
 
     /** Check a LocalSched graph. Returns violation texts (capped
      *  display is the caller's job; the list itself is complete). */
     public static List<String> check(CodeGen code,
-                                     List<CpaFreeInsert.SiteRecord> sites,
+                                     List<FreeInsertion.SiteOutcome> sites,
                                      Map<PointsTo.Site,Set<Node>> useNodes) {
         // Scheduled position per statement node: (block index in
         // code._cfg, index in the block head's outputs). A node's
@@ -71,7 +75,7 @@ public final class CpaSchedCheck {
         }
 
         // CFG successors + enclosing function, mirroring
-        // CpaCListing's construction (whole-program CFG; a Return's
+        // BeforeAfterCListing's construction (whole-program CFG; a Return's
         // successor is the caller's CallEnd, so function assignment
         // stops at Returns).
         List<Node> all = new ArrayList<>();
@@ -104,18 +108,18 @@ public final class CpaSchedCheck {
         }
 
         // Dominated-block sets, computed lazily per free block by
-        // reachability (same definition as CpaFreeInsert.dominates:
+        // reachability (same definition as FreeInsertion.dominates:
         // reachable from dom, not reachable from the function entry
         // without passing through dom).
         Map<CFGNode,Set<CFGNode>> domCache = new IdentityHashMap<>();
 
         List<String> out = new ArrayList<>();
         Set<String> seen = new HashSet<>();
-        for( CpaFreeInsert.SiteRecord rec : sites ) {
+        for( FreeInsertion.SiteOutcome rec : sites ) {
             Set<Node> uses = useNodes.getOrDefault(rec.site, Set.of());
             if( uses.isEmpty() ) continue;
-            for( CpaFreeInsert.InsertedFree f : rec.frees ) {
-                if( f.free==null || f.oldInstance ) continue;
+            for( FreeInsertion.FreePlacement f : rec.frees ) {
+                if( f.free==null || f.abandonmentOldInstance ) continue;
                 long[] fp = pos.get(f.free);
                 CFGNode fb = blockOf.get(f.free);
                 if( fp==null || fb==null ) continue;

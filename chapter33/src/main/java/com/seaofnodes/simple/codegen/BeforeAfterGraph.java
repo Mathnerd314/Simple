@@ -8,7 +8,11 @@ import com.seaofnodes.simple.print.SimpleGraphAdapter;
 import java.util.*;
 
 /** Before/after Sea-of-Nodes graph output (Graphviz DOT) for the
- *  CpaFreeInsert driver, so the free insertion can be demoed as a
+ *
+ *  Theory role: presentation only.  Shows the zero-&gt;freed
+ *  transitions the pass inserted, as a graph diff; no analysis
+ *  decision is made or changed here.
+ *  FreeInsertion driver, so the free insertion can be demoed as a
  *  graph diff, not just a table.
  *
  *  Node kinds, edge roles, labels and types come from Simple's own
@@ -39,7 +43,7 @@ import java.util.*;
  *  FreeNode, plus their immediate def/use neighbours (1 hop).
  *  The DOT header and the driver output say so, with counts.
  *  The small programs are always drawn whole. */
-public final class CpaGraphDot {
+public final class BeforeAfterGraph {
 
     /** Above this many snapshot nodes, emit the focused subgraph. */
     static final int FOCUS_THRESHOLD = 800;
