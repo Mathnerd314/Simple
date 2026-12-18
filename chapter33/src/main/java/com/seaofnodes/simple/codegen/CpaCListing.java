@@ -670,7 +670,10 @@ public final class CpaCListing {
         private String stmtLine(Node s) {
             if( s instanceof FreeNode free )
                 return "free(" + expr(free.in(2)) + ");"
-                     + "  // <== INSERTED free new#" + free._alloc._nid;
+                     + (free._residualized
+                        ? "  // <== RESIDUALIZED guarded free ("
+                          + free._residualNote + ")"
+                        : "  // <== INSERTED free new#" + free._alloc._nid);
             if( s instanceof NewNode nn ) {
                 Node ptr = null;
                 for( int i=0; i<nn.nOuts(); i++ )

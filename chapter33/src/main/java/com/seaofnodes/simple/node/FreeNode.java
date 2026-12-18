@@ -30,8 +30,23 @@ import com.seaofnodes.simple.type.*;
  * simply not inserted.
  */
 public class FreeNode extends CallNode {
-    /** The allocation this free reclaims. */
+    /** The allocation this free reclaims. For a residualized
+     *  copies-in-container free this is one of the container's
+     *  element sites; the runtime object freed is whichever
+     *  instance's counter reached zero, which may come from any
+     *  of the element sites (see _residualized). */
     public final NewNode _alloc;
+
+    /** Residualized guarded free: inserted by the
+     *  copies-in-container residualization (CpaFreeInsert), executed
+     *  only under a synthesized {@code copiesInContainer == 0} test
+     *  at a container abandonment transition. The guard, not a
+     *  static frontier, is what makes this free exact: it fires
+     *  once per object, on the transition that destroys the last
+     *  copy in the container. */
+    public boolean _residualized;
+    /** Human-readable residualization note for listings/reports. */
+    public String _residualNote;
 
     public FreeNode(NewNode alloc, Node ctrl, Node mem, Node ptr) {
         super(null, ctrl, mem, ptr, freeFptr());

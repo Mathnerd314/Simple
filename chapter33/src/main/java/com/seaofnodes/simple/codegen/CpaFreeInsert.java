@@ -48,7 +48,11 @@ import java.util.*;
  *  than passing on a speculative free, or (e) the site's only covering
  *  free is a shared free of a merged value credited to sites that can
  *  co-exist -- one runtime free cannot cover two objects, so totality
- *  reports a named SHARED-FREE failure (see auditSharedFrees). No path
+ *  reports a named SHARED-FREE failure (see auditSharedFrees), or (f)
+ *  the site is an element of a residualized copies-in-container
+ *  container: guarded frees under a synthesized counter==0 test at
+ *  each abandonmentTransition, verified structurally as
+ *  RESIDUALIZED-TOTAL (see residualizeContainers). No path
  *  may reach Stop/Return with a heap object still live and unfreed.
  *  The checker also verifies no
  *  FreeNode occurs before the last may-use (the frontier property, read
@@ -90,6 +94,13 @@ public final class CpaFreeInsert {
          *  it from the per-object FREE-BEFORE-USE / DOUBLE-FREE rules,
          *  which are stated per abstract site, not per instance. */
         public boolean oldInstance;
+        /** Residualized copies-in-container guarded free (see
+         *  residualizeContainers): credited to every element site of
+         *  the container, fires per-instance under the counter==0
+         *  test. Exempt from threadFreeMem/auditSharedFrees and from
+         *  the path-coverage totality rules, which cannot see the
+         *  counter; verified structurally instead. */
+        public boolean residualized;
         /** Statement-level fallback: the last-use statement this free
          *  sits after (at the end of that statement's block). Null for
          *  edge frees. The totality checker's rule (2b) audits it
@@ -137,7 +148,9 @@ public final class CpaFreeInsert {
         public final TotalityResult totality;
         public Object evalResult;
         public String evalError;
-        public int freeCount, heapSites, refinedSites, unsupportedSites, skippedSites, transferredSites, retainedSites;
+        public int freeCount, heapSites, refinedSites, unsupportedSites, skippedSites, transferredSites, retainedSites, residualizedSites;
+        /** Residualized container summaries (copies-in-container), empty when none fired. */
+        public List<String> residualSummaries = List.of();
         /** CEGAR: counterexamples this run produced (see Counterexample),
          *  and which loop iteration produced this result (0 = baseline). */
         public List<Counterexample> counterexamples = List.of();
@@ -426,6 +439,7 @@ public final class CpaFreeInsert {
         e.buildBlockUseIndex();
         long tCollect = System.currentTimeMillis()-t0;
         t0 = System.currentTimeMillis();
+        e.residualizeContainers();
         e.insertAll();
         e.threadFreeMem();
         // Shared-free audit on the insertion-time CFG views, before
@@ -460,6 +474,8 @@ public final class CpaFreeInsert {
         r.phiPredSummary = e.phiPredSummary(phiPreds);
         r.phiPredCandidates = Set.copyOf(e._phiPredCandidates);
         r.freeCount = e.countFrees();
+        r.residualSummaries = e._residualPlans.stream()
+            .map(ResidualPlan::summary).toList();
         for( SiteRecord s : e._sites ) {
             switch( s.status ) {
             case "INSERTED" -> r.heapSites++;
@@ -467,6 +483,7 @@ public final class CpaFreeInsert {
             case "UNSUPPORTED" -> r.unsupportedSites++;
             case "RETAINED" -> r.retainedSites++;
             case "TRANSFERRED" -> r.transferredSites++;
+            case "RESIDUALIZED" -> r.residualizedSites++;
             default -> r.skippedSites++;
             }
         }
@@ -855,6 +872,544 @@ public final class CpaFreeInsert {
 
     // ---- insertion ----------------------------------------------------
 
+    // ---- residualization: copies-in-container counter checks --------
+    //
+    // Allan's copies-in-this-container theory, residualized. The
+    // per-site frontier analysis cannot free the elements of a
+    // container that is mutated in a loop (personarray.smp: random
+    // overwrite-with-new vs copy-from-another-cell, print every step):
+    // site-level may-use stays true through the whole loop, so no
+    // overwrite store is ever a true->false frontier edge, and the
+    // only frontier (the final print loop's exit) has no pointer that
+    // names the survivors. The missing fact is per-INSTANCE
+    // multiplicity in one container -- copiesInContainer, 0/1/many --
+    // which is a runtime fact at each container mutation, not a
+    // static fact at a CFG edge. So the pass residualizes the check
+    // into the IR, exactly where the multiplicity changes:
+    //
+    //   copy-in of a fresh element:   p->copiesInContainer = 1;
+    //   copy-in of a loaded element:  if (p) p->copiesInContainer++;
+    //   abandonmentTransition (a store overwriting a cell, or the
+    //   terminal traversal abandoning each cell after its last use):
+    //       old = people[cell];
+    //       if (old && --old->copiesInContainer == 0) free(old);
+    //       people[cell] = incoming;
+    //
+    // Increment-before-decrement makes a self-copy (src == cell) a
+    // no-op net, never a transient zero. The counter is a synthesized
+    // i64 field appended to the element struct (same class alias as
+    // the existing fields, so it rides the existing memory slice
+    // discipline; allocation size grows by one word). Every guarded
+    // free fires exactly once per object: the counter starts at 1,
+    // counts the cells naming the object, and the transition that
+    // takes it to 0 is by construction the destruction of the last
+    // copy -- after it, no cell names the object, and (scoped
+    // pattern, below) nothing else can name it either, so it can
+    // never be used again and never freed twice. Survivors reach 0
+    // in the terminal traversal, cell by cell; a survivor in k cells
+    // is decremented k times and freed at the last one.
+    //
+    // SCOPE (why so narrow): this is the container pattern, not a
+    // general multiplicity analysis. Detection requires, all in one
+    // function: a fresh array container whose pointer is used only by
+    // element stores/loads (and the length store); element sites of
+    // one struct type whose fresh pointers flow only into container
+    // stores (plus constructor-init wrappers); every container store
+    // storing a fresh element, a container load (copy), or null;
+    // every container load used only as a copy source or a guarded
+    // scalar-field read (the print use) -- no element escapes to a
+    // call, a return, another container, or a field; at least one
+    // store in a loop (the abandonment that needs residualizing);
+    // and a terminal traversal: a guarded container load in a loop
+    // from which no container store is reachable (each cell copy is
+    // abandoned after that read). Anything outside that shape is
+    // left to the frontier analysis / region refinement exactly as
+    // before -- in particular this must not fire on TicTacToe/sys,
+    // where elements escape through calls. Mode 1 only: mode 2's
+    // FRAME_REGION refinement already reclaims these sites at frame
+    // exit (retention, not free-on-last-instance); residualization
+    // is the mode-1 heap+free mechanism that makes the free exact.
+    //
+    // Memory threading: synthesized counter loads/stores are pinned
+    // by control to the block they must execute in (the store's arm,
+    // the guard arm, the merge), take the function's bulk mem parm
+    // (alias 1, so the store alias assert holds for the class alias),
+    // and the guarded FreeNode takes the counter store as its mem
+    // input, ordering free after decrement. The cell store's control
+    // moves to the transition's merge Region, so it executes after
+    // the old-occupant load and the guarded free. Slice Phis are not
+    // rewired: the counter shares the element class alias, whose
+    // slice type already reads i64, and every counter access is
+    // control-pinned, so scheduling cannot move it across the
+    // transition it belongs to. threadFreeMem/auditSharedFrees skip
+    // residualized frees: their mem is already threaded by
+    // construction, and one guarded free credited to several element
+    // sites is the mechanism (it frees whichever site's instance hit
+    // zero), not the shared-free unsoundness the audit names.
+    //
+    // Totality: the path-coverage checker cannot verify a guarded
+    // free (coverage, free-before-use and double-free are all
+    // per-instance counter facts, invisible per site), so
+    // residualized sites get a named RESIDUALIZED-TOTAL verdict from
+    // structural verification of the transition discipline (every
+    // container store has its abandonmentTransition, every copy-in
+    // its increment/init, a terminal traversal exists, guarded frees
+    // match transitions+traversals) -- not a faked path-coverage
+    // PASS. The runtime half of the evidence is Eval2: the counter
+    // logic executes and the program result is unchanged.
+
+    /** One detected container + its residualized transitions. */
+    private static final class ResidualPlan {
+        NewNode container;
+        Node containerPtr;
+        FunNode fun;
+        String elemName;
+        int alias;
+        long counterOff;
+        final List<NewNode> elementSites = new ArrayList<>();
+        final List<FreeNode> guardedFrees = new ArrayList<>();
+        final Map<FreeNode,CFGNode> mergeOf = new IdentityHashMap<>();
+        int containerStores, freshIns, copyIns, abandonments, terminalTraversals;
+        final List<LoadNode> terminalLoads = new ArrayList<>();
+        String summary() {
+            return "RESIDUALIZED container new#" + container._nid
+                + " (" + elemName + " copiesInContainer): "
+                + containerStores + " container store(s) ["
+                + freshIns + " fresh copy-in (counter=1), "
+                + copyIns + " copy copy-in (counter++)], "
+                + abandonments + " abandonmentTransition(s) "
+                + "(--old->copiesInContainer==0 ? free(old)), "
+                + terminalTraversals + " terminal traversal(s), "
+                + guardedFrees.size() + " guarded FreeNode(s) in graph; "
+                + "element sites " + elementSites.stream()
+                    .map(n -> "new#" + n._nid).toList();
+        }
+    }
+
+    private final List<ResidualPlan> _residualPlans = new ArrayList<>();
+    private final Map<Integer,ResidualPlan> _residualBySite = new HashMap<>();
+
+    /** Detect container-multiplicity patterns and residualize the
+     *  counter checks into the IR. Mode 1 only (see scope note). */
+    private void residualizeContainers() {
+        if( _mode != MODE_HEAP_FREE ) return;
+        for( CpaFree.Decision d : _cpa.decisions() ) {
+            if( !(d.site instanceof NewNode ary) || !ary._ts.isAry() ) continue;
+            ResidualPlan plan = detectContainer(ary);
+            if( plan==null ) continue;
+            // One container per element struct name: the counter field
+            // is appended to the struct, so a second container of the
+            // same element type would double-count. Refuse, scoped.
+            boolean clash = _residualPlans.stream()
+                .anyMatch(p -> p.elemName.equals(plan.elemName));
+            if( clash ) continue;
+            applyResidualPlan(plan);
+            _residualPlans.add(plan);
+            for( NewNode e : plan.elementSites )
+                _residualBySite.put(e._nid, plan);
+        }
+    }
+
+    /** The scoped container pattern, or null. Detection only reads
+     *  the graph; applyResidualPlan does the surgery. */
+    private ResidualPlan detectContainer(NewNode ary) {
+        Type elemT = ary._ts._fields[1]._t;
+        if( !(elemT instanceof TypeMemPtr elemPtr) || elemPtr._obj.isAry() )
+            return null;
+        TypeStruct elem = elemPtr._obj;
+        if( elem._fields.length==0 || elem.field("copiesInContainer")!=null )
+            return null;
+        // Counter offset arithmetic assumes word-sized fields and a
+        // constant allocation size (personarray: one i64 field, 8).
+        for( Field f : elem._fields )
+            if( f._extern || !(f._t instanceof TypeInteger ti) || ti.log_size()!=3 )
+                return null;
+        CFGNode aryBlock = cfgOf(ary);
+        FunNode fun = aryBlock==null ? null : funOf(aryBlock);
+        if( fun==null ) return null;
+        Node containerPtr = ptrFor(ary);
+
+        List<StoreNode> stores = new ArrayList<>();
+        List<LoadNode> loads = new ArrayList<>();
+        for( Node n : _all ) {
+            if( n instanceof StoreNode st && st.ptr()==containerPtr
+                    && "[]".equals(st._name) ) stores.add(st);
+            if( n instanceof LoadNode ld && ld.ptr()==containerPtr
+                    && "[]".equals(ld._name) ) loads.add(ld);
+        }
+        if( stores.size()<2 || loads.isEmpty() ) return null;
+        // Container pointer used only by element stores/loads, the
+        // length store, and memory-join self inputs.
+        for( Node u : containerPtr._outputs ) {
+            if( stores.contains(u) || loads.contains(u) ) continue;
+            if( u instanceof StoreNode st && "#".equals(st._name) ) continue;
+            if( u instanceof MemJoinNode ) continue;
+            return null;
+        }
+        // Element sites: decisions of the element struct in this
+        // function, not retained/unsupported (an escaping element is
+        // exactly what the counter cannot account for).
+        ResidualPlan plan = new ResidualPlan();
+        plan.container = ary; plan.containerPtr = containerPtr;
+        plan.fun = fun; plan.elemName = elem._name;
+        plan.alias = elem._fields[0]._alias;
+        plan.counterOff = 8L * elem._fields.length;
+        Map<Node,NewNode> freshPtr = new IdentityHashMap<>();
+        for( CpaFree.Decision d : _cpa.decisions() ) {
+            if( !(d.site instanceof NewNode e) || e._ts.isAry() ) continue;
+            if( !e._ts._name.equals(elem._name) ) continue;
+            CFGNode eb = cfgOf(e);
+            if( eb==null || funOf(eb)!=fun ) return null;
+            if( d.kind.equals("RETAINED") || d.kind.equals("UNSUPPORTED") )
+                return null;
+            if( !(e.in(1) instanceof ConstantNode sz)
+                    || !(sz._type instanceof TypeInteger szi)
+                    || !szi.isConstant() ) return null;
+            plan.elementSites.add(e);
+            freshPtr.put(ptrFor(e), e);
+        }
+        if( plan.elementSites.isEmpty() ) return null;
+        // Fresh pointers flow only into container stores, constructor
+        // wrappers, and memory-join self inputs.
+        for( Node fp : freshPtr.keySet() )
+            for( Node u : fp._outputs ) {
+                if( stores.contains(u) || u instanceof ConstructNode
+                        || u instanceof MemJoinNode ) continue;
+                return null;
+            }
+        // Every store: fresh / copy-load / null, in this function,
+        // control-pinned to a block whose unique successor takes it
+        // as an input (the splice point for the transition diamond).
+        boolean storeInLoop = false;
+        Set<NewNode> freshSeen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for( StoreNode st : stores ) {
+            if( !(st.in(0) instanceof CFGNode b) || !b.blockHead() ) return null;
+            if( funOf(b)!=fun ) return null;
+            if( spliceSuccessor(b)==null ) return null;
+            if( inLoop(b) ) storeInLoop = true;
+            Node v = st.val();
+            if( freshPtr.containsKey(v) ) freshSeen.add(freshPtr.get(v));
+            else if( loads.contains(v) ) {}
+            else if( v!=null && v._type==Type.NIL ) {}
+            else return null;
+        }
+        if( !storeInLoop || freshSeen.size()!=plan.elementSites.size() )
+            return null;
+        // Every load: copy source, or guarded scalar-field read.
+        // Terminal traversal: guarded read in a loop, no container
+        // store reachable from the load's block.
+        int terminal = 0;
+        for( LoadNode ld : loads ) {
+            if( !(ld.in(0) instanceof CFGNode b) || funOf(b)!=fun )
+                return null;
+            boolean guardedRead = false;
+            for( Node u : ld._outputs ) {
+                if( stores.contains(u) ) continue;
+                if( u instanceof IfNode ) continue;
+                if( u instanceof GuardNode g ) {
+                    if( !g._nonZero ) return null;
+                    if( !(g.in(0) instanceof CFGNode arm) ) return null;
+                    if( spliceSuccessor(arm)==null ) return null;
+                    for( Node gu : g._outputs ) {
+                        if( !(gu instanceof LoadNode fld)
+                                || fld.ptr()!=g
+                                || fld._type instanceof TypeMemPtr )
+                            return null;
+                    }
+                    guardedRead = true;
+                    continue;
+                }
+                return null;
+            }
+            if( guardedRead && inLoop(b) ) {
+                boolean storeReachable = stores.stream().anyMatch(st ->
+                    reaches(b, (CFGNode)st.in(0)));
+                if( !storeReachable ) { terminal++; plan.terminalLoads.add(ld); }
+            }
+        }
+        if( terminal==0 ) return null;
+        plan.containerStores = stores.size();
+        plan.terminalTraversals = terminal;
+        // Stash the classified nodes for apply via thread-locals of
+        // the plan: recomputed there from the same predicates.
+        return plan;
+    }
+
+    /** Unique CFG successor of block b that takes b as a direct
+     *  input -- the edge a transition diamond splices onto. */
+    private CFGNode spliceSuccessor(CFGNode b) {
+        List<CFGNode> succ = _succ.getOrDefault(b, List.of());
+        if( succ.size()!=1 ) return null;
+        CFGNode s = succ.get(0);
+        for( int i=0; i<s.nIns(); i++ ) if( s.in(i)==b ) return s;
+        return null;
+    }
+
+    /** Append the copiesInContainer field to every variant of the
+     *  element struct reachable from node types (defined, init,
+     *  array-element and guard views are distinct interned structs
+     *  with one name; Eval2 alloc/load/store resolve the field by
+     *  name against the variant on the pointer, so all must carry
+     *  it). Existing field order is preserved, the alias is the
+     *  class alias the existing fields already carry (so the cached
+     *  alias set is unchanged), and allocation sizes grow by a word.
+     *  This mutates interned types in place -- scoped to the
+     *  residualized struct, after analysis, before TypeCheck/Eval2/
+     *  scheduling; no phase after this point re-interns the struct
+     *  by its old shape. */
+    private void augmentElementStruct(ResidualPlan plan) {
+        Set<Type> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<TypeStruct> variants = Collections.newSetFromMap(new IdentityHashMap<>());
+        for( Node n : _all ) {
+            collectStructVariants(n._type, plan.elemName, seen, variants);
+            if( n instanceof NewNode nn )
+                collectStructVariants(nn._ts, plan.elemName, seen, variants);
+        }
+        Type declared = com.seaofnodes.simple.parser.Parser.TYPES.get(plan.elemName);
+        collectStructVariants(declared, plan.elemName, seen, variants);
+        Field counter = Field.make("copiesInContainer",
+            TypeInteger.BOT, plan.alias, false);
+        for( TypeStruct ts : variants ) {
+            if( ts.field("copiesInContainer")!=null ) continue;
+            Field[] flds = Arrays.copyOf(ts._fields, ts._fields.length+1);
+            flds[ts._fields.length] = counter;
+            ts._fields = flds;
+        }
+        // Allocation size: one more word, for the element sites and
+        // any constructor-body allocation of the same struct.
+        for( Node n : _all ) {
+            if( n instanceof NewNode nn && !nn._ts.isAry()
+                    && nn._ts._name.equals(plan.elemName)
+                    && nn.in(1) instanceof ConstantNode sz
+                    && sz._type instanceof TypeInteger szi && szi.isConstant() )
+                nn.setDef(1, _code.con(szi.value()+8));
+        }
+    }
+
+    private void collectStructVariants(Type t, String name,
+            Set<Type> seen, Set<TypeStruct> out) {
+        if( t==null || !seen.add(t) ) return;
+        if( t instanceof TypeStruct ts && name.equals(ts._name) ) out.add(ts);
+        for( int i=0; i<t.nkids(); i++ )
+            collectStructVariants(t.at(i), name, seen, out);
+    }
+
+    /** Bulk mem parm of the plan's function (alias 1). */
+    private Node bulkMem(ResidualPlan plan) {
+        for( Node o : plan.fun._outputs )
+            if( o instanceof ParmNode p && p._type instanceof TypeMem tm
+                    && tm._alias==1 ) return p;
+        return null;
+    }
+
+    private Node counterLoad(ResidualPlan plan, Node ctrl, Node ptr) {
+        return counterLoad(plan, ctrl, bulkMem(plan), ptr);
+    }
+
+    private Node counterLoad(ResidualPlan plan, Node ctrl, Node mem, Node ptr) {
+        return new LoadNode(null, "copiesInContainer", plan.alias,
+            ctrl, mem, ptr, _code.con(plan.counterOff)).init();
+    }
+
+    private Node counterStore(ResidualPlan plan, Node ctrl, Node ptr, Node val) {
+        // init=true: the counter is a compiler-owned field, written
+        // through whatever view (read-only guard, fresh pointer) the
+        // transition holds; the source-level final/RO store check
+        // does not apply to a field the source cannot name.
+        // peephole, not init: idealize freezes the store width from
+        // the declared field type (StoreNode.err asserts size>0
+        // after FinalizeIR).
+        return new StoreNode(null, "copiesInContainer", plan.alias,
+            TypeInteger.BOT, ctrl, bulkMem(plan), ptr,
+            _code.con(plan.counterOff), val, true).peephole();
+    }
+
+    /** A residualized guarded free under its counter==0 test. The
+     *  free's mem is the counter store, so it is ordered after the
+     *  decrement that authorized it. */
+    private FreeNode residualizedCounterCheck(ResidualPlan plan,
+            Node ctrl, Node mem, Node ptr, String note) {
+        FreeNode free = new FreeNode(plan.elementSites.get(0), ctrl, mem, ptr).init();
+        free._residualized = true;
+        free._residualNote = note;
+        CallEndNode cend = new CallEndNode(free,
+            TypeRPC.constant(_code.rpc("free"))).init();
+        CProjNode ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
+        if( ctrl instanceof CFGNode c ) cend._ltree = ctrlOut._ltree = c._ltree;
+        new ProjNode(cend, 1, ScopeNode.MEM0).init();
+        plan.guardedFrees.add(free);
+        return free;
+    }
+
+    /** Splice an If diamond between block b and its successor:
+     *  b -> If(cond) -> trueArm / falseArm -> merge Region -> succ.
+     *  Returns {trueArm, falseArm, merge}; the caller pins the true
+     *  arm's work to trueArm and rewires succ's b input to merge
+     *  (via finishDiamond, once the true arm's end control is known). */
+    private CFGNode[] startDiamond(CFGNode b, Node cond) {
+        IfNode iff = new IfNode(b, cond).init();
+        CProjNode trueArm = new CProjNode(iff, 0, "True").init();
+        CProjNode falseArm = new CProjNode(iff, 1, "False").init();
+        RegionNode merge = new RegionNode(null,
+            new Node[]{null, trueArm, falseArm}).init();
+        // LoopTree already ran (Allocation is after it): synthesized
+        // CFG nodes inherit the splice block's loop nesting, which is
+        // where the diamond executes.
+        iff._ltree = trueArm._ltree = falseArm._ltree = merge._ltree
+            = b._ltree;
+        return new CFGNode[]{trueArm, falseArm, merge};
+    }
+
+    /** Close a diamond: trueEnd (a free's ctrl-out, or the true arm
+     *  itself) feeds the merge, and succ's input from b becomes the
+     *  merge. When succ is null the caller chains another diamond
+     *  off the merge instead. */
+    private void finishDiamond(CFGNode b, CFGNode succ,
+            CFGNode[] diamond, Node trueEnd) {
+        RegionNode merge = (RegionNode)diamond[2];
+        merge.setDef(1, trueEnd);
+        if( succ!=null ) {
+            boolean rewired = false;
+            for( int i=0; i<succ.nIns(); i++ )
+                if( succ.in(i)==b ) { succ.setDef(i, merge); rewired = true; }
+            if( !rewired ) throw new IllegalStateException(
+                "residualized diamond: successor #" + succ._nid
+                + " has no input from block #" + b._nid);
+        }
+    }
+
+    private Node freeCtrlOut(FreeNode free) {
+        for( Node o : free.cend()._outputs )
+            if( o instanceof CProjNode p && p._idx==0 ) return p;
+        throw new IllegalStateException("residualized free has no ctrl out");
+    }
+
+    /** The abandonmentTransition for one container store: copy-in
+     *  accounting for the incoming value, then decrement-and-maybe-
+     *  free of the old occupant, then the store itself (its control
+     *  moves to the final merge, after the guarded free). */
+    private void residualizeStore(ResidualPlan plan, StoreNode st,
+            Map<Node,NewNode> freshPtr, List<LoadNode> loads) {
+        CFGNode b = (CFGNode)st.in(0);
+        CFGNode succ = spliceSuccessor(b);
+        Node incoming = st.val();
+        CFGNode cur = b;
+        Node decMem = bulkMem(plan);
+        Node initStore = null;
+        // Copy-in first: increment-before-decrement, so a self-copy
+        // never transiently reaches zero.
+        if( freshPtr.containsKey(incoming) ) {
+            initStore = counterStore(plan, b, incoming, _code.con(1));
+            plan.freshIns++;
+        } else if( loads.contains(incoming) ) {
+            CFGNode[] dia = startDiamond(cur, incoming);
+            Node guard = new GuardNode(true, dia[0], incoming).init();
+            Node cnt = counterLoad(plan, dia[0], guard);
+            Node inc = new AddNode(cnt, _code.con(1), (byte)1).init();
+            Node incStore = counterStore(plan, dia[0], guard, inc);
+            finishDiamond(cur, null, dia, dia[0]);
+            // Memory-chain the increment into the decrement load:
+            // the MemPhi pins the increment store to its guard arm
+            // (an unused store is never scheduled late, and its
+            // value input then never computes -- Eval2 NPE), and
+            // orders it before the decrement when src == cell.
+            decMem = new MemPhiNode(ScopeNode.memName(plan.alias),
+                plan.alias, dia[2], incStore, bulkMem(plan)).init();
+            cur = dia[2];
+            plan.copyIns++;
+        }
+        // Abandonment: load the old occupant (same offset expression
+        // as the store, pre-store memory slice), decrement, free at
+        // zero. Null old occupant (initial fill) skips both.
+        Node old = new LoadNode(null, "[]", st._alias, cur, st.mem(),
+            plan.containerPtr, st.off()).init();
+        CFGNode[] dia = startDiamond(cur, old);
+        // Anti-dependence edge (the GCM anti_dep idiom): the fresh
+        // counter init must execute in b, before the transition;
+        // without a use it is scheduled only by its ctrl slot and
+        // can sink past the branch.
+        if( initStore!=null ) dia[0].in(0).addDef(initStore);
+        Node guard = new GuardNode(true, dia[0], old).init();
+        Node cnt = counterLoad(plan, dia[0], decMem, guard);
+        Node dec = new SubNode(cnt, _code.con(1), (byte)1).init();
+        Node decStore = counterStore(plan, dia[0], guard, dec);
+        Node isZero = new BoolNode.EQ(dec, _code.con(0), (byte)1).init();
+        CFGNode[] freeDia = startDiamond(dia[0], isZero);
+        // The decrement store must execute on BOTH arms of the
+        // counter==0 test, not sink into the free arm (its only
+        // other use is the free's mem input): anti-dependence edge
+        // on the If (not the EQ: BoolNode.err checks every input).
+        freeDia[0].in(0).addDef(decStore);
+        FreeNode free = residualizedCounterCheck(plan, freeDia[0],
+            decStore, guard,
+            "copiesInContainer==0 at abandonmentTransition, container new#"
+                + plan.container._nid);
+        finishDiamond(dia[0], null, freeDia, freeCtrlOut(free));
+        // succ's input is the store's original block b, not cur:
+        // chained diamonds (copy-in increment, then abandonment)
+        // hang off b, and the final merge replaces b's edge.
+        finishDiamond(b, succ, dia, freeDia[2]);
+        plan.mergeOf.put(free, dia[2]);
+        plan.abandonments++;
+        // The cell store executes after the transition.
+        st.setDef(0, dia[2]);
+    }
+
+    /** Terminal traversal abandonment: after the guarded read of a
+     *  cell, that cell's copy is abandoned -- decrement, free at
+     *  zero. A survivor in k cells is freed at its last cell. */
+    private void residualizeTerminal(ResidualPlan plan, LoadNode ld) {
+        for( Node u : new ArrayList<>(ld._outputs) ) {
+            if( !(u instanceof GuardNode g) ) continue;
+            CFGNode arm = (CFGNode)g.in(0);
+            CFGNode succ = spliceSuccessor(arm);
+            // Pin the guarded field reads to the arm block: the
+            // decrement/free diamond follows it, and a floating read
+            // must not sink past the free (scheduled-order).
+            for( Node gu : g._outputs )
+                if( gu instanceof LoadNode fld && fld.in(0)==null )
+                    fld.setDef(0, arm);
+            Node cnt = counterLoad(plan, arm, g);
+            Node dec = new SubNode(cnt, _code.con(1), (byte)1).init();
+            Node decStore = counterStore(plan, arm, g, dec);
+            Node isZero = new BoolNode.EQ(dec, _code.con(0), (byte)1).init();
+            CFGNode[] dia = startDiamond(arm, isZero);
+            // Decrement on both arms (see abandonmentTransition),
+            // and the guarded reads before the branch: a floating
+            // field load must not sink past the guarded free.
+            dia[0].in(0).addDef(decStore);
+            for( Node gu : g._outputs )
+                if( gu instanceof LoadNode fld ) dia[0].in(0).addDef(fld);
+            FreeNode free = residualizedCounterCheck(plan, dia[0],
+                decStore, g,
+                "copiesInContainer==0 at terminal traversal, container new#"
+                    + plan.container._nid);
+            finishDiamond(arm, succ, dia, freeCtrlOut(free));
+            plan.mergeOf.put(free, dia[2]);
+        }
+    }
+
+    private void applyResidualPlan(ResidualPlan plan) {
+        augmentElementStruct(plan);
+        List<StoreNode> stores = new ArrayList<>();
+        List<LoadNode> loads = new ArrayList<>();
+        Map<Node,NewNode> freshPtr = new IdentityHashMap<>();
+        for( NewNode e : plan.elementSites ) freshPtr.put(ptrFor(e), e);
+        for( Node n : _all ) {
+            if( n instanceof StoreNode st && st.ptr()==plan.containerPtr
+                    && "[]".equals(st._name) ) stores.add(st);
+            if( n instanceof LoadNode ld && ld.ptr()==plan.containerPtr
+                    && "[]".equals(ld._name) ) loads.add(ld);
+        }
+        stores.sort(Comparator.comparingInt(s -> s._nid));
+        for( StoreNode st : stores )
+            residualizeStore(plan, st, freshPtr, loads);
+        // Terminal traversals were identified in detection, over
+        // the pre-splice CFG.
+        for( LoadNode ld : plan.terminalLoads )
+            residualizeTerminal(plan, ld);
+    }
+
     private void insertAll() {
         for( CpaFree.Decision d : _cpa.decisions() ) {
             if( !(d.site instanceof NewNode nnn) ) continue;
@@ -863,6 +1418,21 @@ public final class CpaFreeInsert {
             SiteRecord rec = new SiteRecord(d, site);
             _sites.add(rec);
             if( site==null ) { rec.status="SKIPPED"; rec.reclamationNote="no PointsTo site"; continue; }
+            ResidualPlan plan = _residualBySite.get(nnn._nid);
+            if( plan!=null ) {
+                rec.status = "RESIDUALIZED";
+                rec.reclamationNote = plan.summary();
+                for( FreeNode free : plan.guardedFrees ) {
+                    InsertedFree f = new InsertedFree(d, free, free.in(2),
+                        "residualized", "INSERTED",
+                        "guarded free under copiesInContainer==0 ("
+                            + free._residualNote + ")",
+                        plan.mergeOf.get(free));
+                    f.residualized = true;
+                    rec.frees.add(f);
+                }
+                continue;
+            }
             insertForSite(rec, site, nnn, d);
             if( CpaFree.Stats.on() )
                 System.err.println("INSERT_SITE new#" + nnn._nid + " " + d.kind
@@ -917,7 +1487,7 @@ public final class CpaFreeInsert {
         Map<FreeNode,List<InsertedFree>> recsOf = new IdentityHashMap<>();
         for( SiteRecord rec : _sites )
             for( InsertedFree f : rec.frees )
-                if( f.free!=null ) {
+                if( f.free!=null && !f.residualized ) {
                     byFree.computeIfAbsent(f.free, k -> new ArrayList<>()).add(rec);
                     recsOf.computeIfAbsent(f.free, k -> new ArrayList<>()).add(f);
                 }
@@ -3368,7 +3938,8 @@ public final class CpaFreeInsert {
         for( SiteRecord rec : _sites ) {
             if( rec.site!=null ) bySite.put(rec.site, rec);
             for( InsertedFree f : rec.frees ) {
-                if( !f.status.equals("INSERTED") || f.free==null || f.oldInstance )
+                if( !f.status.equals("INSERTED") || f.free==null || f.oldInstance
+                        || f.residualized )
                     continue;
                 byFree.computeIfAbsent(f.free, k -> new IdentityHashMap<>())
                       .putIfAbsent(rec, f);
@@ -3486,6 +4057,31 @@ public final class CpaFreeInsert {
             // away (only a non-retention proof for the boundary could).
             if( "RETAINED".equals(rec.status) ) {
                 t.fail(label, "RETAINED: no free inserted; " + rec.decision.reason);
+                continue;
+            }
+            // Residualized site: coverage is a per-instance counter
+            // fact, not a path fact, so the rules below cannot verify
+            // it and would false-positive (guarded free in a loop,
+            // may-use true after it, free reachable again). Verify
+            // the transition discipline structurally instead and say
+            // so by name -- RESIDUALIZED-TOTAL, not a path PASS.
+            if( "RESIDUALIZED".equals(rec.status) ) {
+                ResidualPlan plan = _residualBySite.get(nnn._nid);
+                boolean discipline = plan!=null
+                    && plan.abandonments==plan.containerStores
+                    && plan.freshIns+plan.copyIns<=plan.containerStores
+                    && plan.terminalTraversals>=1
+                    && plan.guardedFrees.size()
+                        == plan.abandonments+plan.terminalTraversals;
+                if( discipline )
+                    t.pass(label, "RESIDUALIZED-TOTAL (copiesInContainer counter check: "
+                        + plan.abandonments + " abandonmentTransition(s) + "
+                        + plan.terminalTraversals + " terminal traversal(s), "
+                        + plan.guardedFrees.size() + " guarded free(s); "
+                        + "structural verification, not path coverage)");
+                else
+                    t.fail(label, "RESIDUALIZED-INCOMPLETE: counter discipline "
+                        + "does not cover every container transition");
                 continue;
             }
             // Shared-free audit: the covering free this site was
@@ -4196,6 +4792,7 @@ public final class CpaFreeInsert {
             + " | heap+free sites: " + r.heapSites + " | refined: " + r.refinedSites
             + " | unsupported: " + r.unsupportedSites + " | skipped: " + r.skippedSites
             + " | transferred: " + r.transferredSites + " | retained: " + r.retainedSites
+            + " | residualized: " + r.residualizedSites
             + " | If-mem walk unblocked: " + r.memWalkUnblocked + " edge mem(s)");
         if( r.ambiguity!=null ) {
             System.out.println(r.ambiguity.summary());
@@ -4219,6 +4816,7 @@ public final class CpaFreeInsert {
                 System.out.println("    " + top.get(i).getValue() + "x " + top.get(i).getKey());
             if( top.size()>100 ) System.out.println("    ... and " + (top.size()-100) + " more datum classes");
         }
+        for( String rs : r.residualSummaries ) System.out.println(rs);
         if( cegar ) System.out.println("CEGAR iterations used: " + (r.cegarIteration+1));
         System.out.println("totality ok: " + r.totality.ok);
         for( String f : r.totality.failures ) System.out.println("  FAIL " + f);

@@ -33,48 +33,60 @@
 // double-free: arg=42 wants 26 frees at overwrites + 7 after
 // the final print = 33, one per person created.
 //
-// WHERE IT BREAKS TODAY (measured 2026-12-18, abaf6285 + this
-// file; driver: personarray.smp 42 both c):
-//   Sites: array new#111 (FIXED_SLOT), initial-fill Person
-//   new#502 and in-loop Person new#516 (both FRAME_REGION,
-//   "loop site accumulating objects used after the loop",
-//   uses=11, frontier=[2->6, 361->363] -- 361->363 is the final
-//   print loop's exit edge).
-//   Mode 1 (heap+free): 1 FreeNode -- the array, after the final
-//     print loop.  Both Person sites SKIPPED, totality FALSE
-//     (LEAK at Return), Eval2 = 7321, scheduled-order 0
-//     violations.  The only frontier edge either Person site
-//     gets is the exit of the final print loop; the pointer
-//     available there is the last cell load, whose def block
-//     (the print-loop body) does not dominate the exit block,
-//     so the free is not placeable -- and rightly so: freeing
-//     that one loaded pointer once would free whichever person
-//     happened to be loaded last, miss every other survivor,
-//     and say nothing about the 26 persons already stomped.
-//   Mode 2 (stack/region): 0 FreeNodes, all 3 sites REFINED,
-//     totality TRUE, Eval2 = 7321, scheduled-order 0.  This
-//     "pass" is retention, not the frontier: FRAME_REGION
-//     bulk-reclaims every person at frame exit, so a person
-//     stomped at step 3 is retained to return.  Sound if region
-//     lowering existed; it is fork option (3), accept retention
-//     to loop exit, not free-on-last-instance.
-//   Why no overwrite frontier: the analysis is per allocation
-//   SITE, and site-level may-use stays true through the whole
-//   loop (some instance of the site may be printed next step),
-//   so no CFG edge inside the loop is a true->false frontier
-//   and the overwrite store is never even a candidate free
-//   point.  The missing accounting is per-INSTANCE multiplicity
-//   in one container: copies-in-this-array (0/1/many), updated
-//   only at container mutation (overwrite decrements the old
-//   occupant, copy increments the copied person).  With it, the
-//   frontier is a runtime fact at the store: old occupant's
-//   count hits 0 => free there; survivors' counts hit 0 after
-//   the final print.  Without it, exact freeing needs counting
-//   somewhere -- analysis, runtime check residualized at the
-//   store, or region retention (mode 2 today).  This is the
-//   named negative-set case for static per-site freeing and
-//   the positive-set case for copies-in-container accounting;
-//   no multiplicity implementation is attempted here.
+// RESIDUALIZED (2026-12-18, mode 1): the pass now detects this
+// container pattern and residualizes the copies-in-container
+// counter check into the IR at every abandonmentTransition:
+//   fresh copy-in:  p->copiesInContainer = 1;
+//   copy copy-in:   if (p) p->copiesInContainer++;
+//   cell overwrite: old = people[cell];
+//                   if (old) { old->copiesInContainer--;
+//                              if (old->copiesInContainer-1 == 0)
+//                                  free(old); }
+//                   people[cell] = incoming;
+//   terminal traversal (final print): after reading p.id,
+//                   decrement and free at zero, cell by cell --
+//                   a survivor in k cells frees at its last cell.
+// Increment-before-decrement makes a self-copy (src == cell) net
+// zero, never a transient free.  The counter is a synthesized i64
+// field appended to Person (allocation grows one word, 8 -> 16).
+//
+// Measured (driver: personarray.smp 42 both c): mode 1 totality
+// ok, Eval2 = 7321, scheduled-order 0 violations, 5 FreeNodes in
+// graph (array free after the final print + 4 guarded frees: 3
+// store transitions + 1 terminal traversal), both Person sites
+// RESIDUALIZED-TOTAL -- structural verification of the transition
+// discipline, not path coverage (the checker cannot see the
+// counter).  The guarded frees execute 26 + 7 = 33 times at
+// arg=42 by the counter invariant; Eval2's FreeNode is a no-op
+// with no execution hook, so the count is not instrumented --
+// the evidence is the invariant, the listing
+// (personarray-mode1-after.c), and Eval2 sums unchanged at
+// arg=42 (7321), arg=0 (10800) and across seeds vs mode 2.
+// Mode 2 unchanged: 0 FreeNodes, all 3 sites REFINED by
+// FRAME_REGION retention to frame exit -- sound, but retention,
+// not free-on-last-instance.
+//
+// Why the frontier alone could not do this: the analysis is per
+// allocation SITE, and site-level may-use stays true through the
+// whole loop (some instance may be printed next step), so no
+// overwrite store is a true->false frontier and the only frontier
+// (final print exit) has no pointer naming the survivors.  The
+// multiplicity is per-INSTANCE and runtime: copies-in-this-array
+// (0/1/many), updated only at container mutation.  Residualizing
+// the check at the mutation is the mechanism; the frontier is
+// then a runtime fact (counter hits 0), not a CFG edge.
+//
+// Scope limits (detection is deliberately narrow, see
+// residualizeContainers in CpaFreeInsert.java): one function; a
+// fresh array container used only by element stores/loads; one
+// element struct type, word-sized fields, fresh pointers flowing
+// only into container stores; every store fresh/copy/null; every
+// load a copy source or guarded scalar read (no element escapes
+// to a call/return/field/other container); a store in a loop; a
+// terminal traversal (guarded load loop with no container store
+// reachable after it).  Outside that shape the pass falls back
+// to frontier/region exactly as before (TicTacToe: residualized
+// 0, baseline unchanged).
 struct Person {
     i64 id;
     new Person = { i64 id -> self.id=id; };

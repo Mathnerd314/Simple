@@ -178,28 +178,30 @@ public class CpaFreeTest {
             }
     }
 
-    @Test public void testPersonArrayKnownBreak() throws Exception {
-        // KNOWN BREAK, asserting current documented behavior -- NOT
-        // a pass.  Cliff's evil loop (2026-12-11): 8-cell Person
-        // array, 64 steps of random overwrite-with-new vs
-        // copy-from-another-cell (deterministic LCG seeded from
-        // arg; sys has no rand), printing (id sum) every step and
-        // after the loop.  arg=42: 33 persons, 26 last-copy
-        // overwrites, 7 distinct survivors; the obligation is
-        // free-on-last-instance (26 at overwrites + 7 after the
-        // final print).  The pass is per allocation SITE: site
-        // may-use stays true through the loop, so no overwrite is
-        // a frontier; both Person sites get only the final print
-        // loop's exit edge, where the available pointer (last cell
-        // load) does not dominate the exit -- SKIPPED, totality
-        // LEAK.  Mode 2 "passes" by FRAME_REGION retention to
-        // frame exit, not by the frontier.  Missing mechanism:
-        // copies-in-this-array multiplicity (0/1/many), updated at
-        // container mutation, free when an overwrite takes the
-        // old occupant to 0.  Full writeup in
-        // cpa-programs/personarray.smp header.  If this test starts
-        // failing because mode 1 frees persons, that is progress:
-        // update it to assert the new behavior.
+    @Test public void testPersonArrayResidualized() throws Exception {
+        // RESIDUALIZED (was the documented known break): Cliff's evil
+        // loop (2026-12-11): 8-cell Person array, 64 steps of random
+        // overwrite-with-new vs copy-from-another-cell (deterministic
+        // LCG seeded from arg; sys has no rand), printing (id sum)
+        // every step and after the loop.  arg=42: 33 persons, 26
+        // last-copy overwrites, 7 distinct survivors; arg=0: 40
+        // persons, 35 + 5.  The per-site frontier cannot free the
+        // persons (site may-use stays true through the loop), so
+        // mode 1 residualizes Allan's copies-in-container counter
+        // into the IR: copiesInContainer field, counter=1 on fresh
+        // copy-in, counter++ on copy copy-in, and at every
+        // abandonmentTransition (cell overwrite, terminal traversal)
+        // --old->copiesInContainer==0 ? free(old).  4 guarded
+        // FreeNodes in the graph (3 store transitions + 1 terminal
+        // traversal) plus the array free; the guarded frees execute
+        // 26 + 7 = 33 times at arg=42 by the counter invariant
+        // (Eval2's FreeNode is a no-op with no execution hook, so
+        // the count is verified structurally + by the unchanged
+        // Eval2 sums, not instrumented).  Totality verdict is the
+        // named RESIDUALIZED-TOTAL (structural verification of the
+        // transition discipline), not path coverage.  Mode 2 is
+        // unchanged: FRAME_REGION retention, 0 frees.  Full writeup
+        // in cpa-programs/personarray.smp header.
         String source = """
             struct Person {
                 i64 id;
@@ -239,24 +241,36 @@ public class CpaFreeTest {
             return run_noInline(arg);
             """;
         RunResult m1 = run(source, 42, CpaFreeInsert.MODE_HEAP_FREE);
-        assertNull("Eval2 error: " + m1.evalError, m1.evalError);
-        assertEquals("7321", String.valueOf(m1.evalResult));
-        // Only the array is freed; both Person sites are skipped.
-        assertEquals(1, m1.freeCount);
-        assertEquals(2, m1.skippedSites);
-        assertEquals(0, m1.retainedSites);
-        assertFalse("mode 1 must not pass totality on the person sites",
-                    m1.totality.ok);
-        assertEquals(2, m1.totality.failures.size());
-        assertTrue(m1.totality.failures.toString(),
-                   m1.totality.failures.stream()
-                       .allMatch(f -> f.contains("LEAK")));
-        assertNotNull(m1.schedViolations);
-        assertTrue(m1.schedViolations.isEmpty());
+        assertClean(m1, "7321", 5);
+        assertEquals(2, m1.residualizedSites);
+        assertEquals(0, m1.skippedSites);
+        assertEquals(1, m1.residualSummaries.size());
+        assertTrue(m1.residualSummaries.toString(),
+                   m1.residualSummaries.get(0).contains("copiesInContainer"));
+        assertTrue(m1.totality.perSite.toString(),
+                   m1.totality.perSite.values().stream()
+                       .filter(v -> v.startsWith("RESIDUALIZED-TOTAL"))
+                       .count() == 2);
+        // arg=0: 10800, same residualized shape.
+        RunResult m1z = run(source, 0, CpaFreeInsert.MODE_HEAP_FREE);
+        assertClean(m1z, "10800", 5);
+        assertEquals(2, m1z.residualizedSites);
+        // Counter logic must not corrupt the program: mode 1 sums
+        // match mode 2 (region retention, no counter) across seeds.
+        for( long seed = 1; seed <= 5; seed++ ) {
+            RunResult a = run(source, seed, CpaFreeInsert.MODE_HEAP_FREE);
+            RunResult b = run(source, seed, CpaFreeInsert.MODE_STACK_REGION);
+            assertNull("Eval2 error: " + a.evalError, a.evalError);
+            assertEquals("seed " + seed, String.valueOf(b.evalResult),
+                         String.valueOf(a.evalResult));
+            assertTrue("seed " + seed + " totality: " + a.totality.failures,
+                       a.totality.ok);
+        }
         // Mode 2: retention to frame exit, totality true, no frees.
         RunResult m2 = run(source, 42, CpaFreeInsert.MODE_STACK_REGION);
         assertClean(m2, "7321", 0);
         assertEquals(3, m2.refinedSites);
+        assertEquals(0, m2.residualizedSites);
     }
 
     @Test public void testSharedFreePerObject() throws Exception {
