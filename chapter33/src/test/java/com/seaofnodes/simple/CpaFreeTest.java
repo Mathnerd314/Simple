@@ -120,15 +120,12 @@ public class CpaFreeTest {
     }
 
     @Test public void testRetentionBoundaries() throws Exception {
-        // Cliff's retention cases (AllocationChoicesTest.
-        // NativeRetentionAndUnresolvedEffects, AllocationSignaturesTest.
-        // UnknownAndRecursionAreBoundaries / StaticObjectsAreNotFreshPerCall):
-        // the Box escapes to a native/retain call or a static saved
-        // field, so freeing it at the visible frontier would speculate
-        // that the other side does not retain.  Honest exit instead:
-        // RETAINED decision, no FreeNode, totality reports a named
-        // RETAINED failure (not a pass).  Eval2 is not asserted: it is
-        // null/NPE on these programs pre-existing, untransformed.
+        // Cliff's retention cases (NativeRetentionAndUnresolvedEffects,
+        // UnknownAndRecursionAreBoundaries, StaticObjectsAreNotFreshPerCall):
+        // the Box escapes to a native/retain call or a static field, so
+        // a frontier free would speculate the other side does not
+        // retain.  RETAINED, no FreeNode, named totality failure.
+        // Eval2 not asserted: null/NPE on these, pre-existing.
         String[] sources = {
             """
             struct Box { i64 x; new Box={i64 x -> self.x=x;}; };
@@ -179,29 +176,19 @@ public class CpaFreeTest {
     }
 
     @Test public void testPersonArrayResidualized() throws Exception {
-        // RESIDUALIZED (was the documented known break): Cliff's evil
-        // loop (2026-12-11): 8-cell Person array, 64 steps of random
-        // overwrite-with-new vs copy-from-another-cell (deterministic
-        // LCG seeded from arg; sys has no rand), printing (id sum)
-        // every step and after the loop.  arg=42: 33 persons, 26
-        // last-copy overwrites, 7 distinct survivors; arg=0: 40
-        // persons, 35 + 5.  The per-site frontier cannot free the
-        // persons (site may-use stays true through the loop), so
-        // mode 1 residualizes Allan's copies-in-container counter
-        // into the IR: copiesInContainer field, counter=1 on fresh
-        // copy-in, counter++ on copy copy-in, and at every
-        // abandonmentTransition (cell overwrite, terminal traversal)
-        // --old->copiesInContainer==0 ? free(old).  4 guarded
-        // FreeNodes in the graph (3 store transitions + 1 terminal
-        // traversal) plus the array free; the guarded frees execute
-        // 26 + 7 = 33 times at arg=42 by the counter invariant
-        // (Eval2's FreeNode is a no-op with no execution hook, so
-        // the count is verified structurally + by the unchanged
-        // Eval2 sums, not instrumented).  Totality verdict is the
-        // named RESIDUALIZED-TOTAL (structural verification of the
-        // transition discipline), not path coverage.  Mode 2 is
-        // unchanged: FRAME_REGION retention, 0 frees.  Full writeup
-        // in cpa-programs/personarray.smp header.
+        // Cliff's evil loop (Dec 11 club): 8-cell Person array, 64
+        // steps of overwrite-with-new vs copy-from-another-cell,
+        // printing every step.  Site may-use stays true through the
+        // loop, so no frontier frees the persons; mode 1 residualizes
+        // the copiesInContainer counter into the IR (counter=1 fresh
+        // copy-in, counter++ copy copy-in, --old->copiesInContainer
+        // ==0 ? free(old) at each abandonmentTransition): 4 guarded
+        // FreeNodes + the array free, executing 26 overwrite + 7
+        // survivor = 33 times at arg=42 by the counter invariant
+        // (Eval2's free is a no-op, so the count is structural, not
+        // instrumented).  Totality: RESIDUALIZED-TOTAL, not path
+        // coverage.  Mode 2: FRAME_REGION retention, 0 frees.
+        // Full writeup in cpa-programs/personarray.smp.
         String source = """
             struct Person {
                 i64 id;
@@ -274,17 +261,13 @@ public class CpaFreeTest {
     }
 
     @Test public void testSharedFreePerObject() throws Exception {
-        // Shared-free accounting (Cliff's AllocationSignaturesTest
-        // FreshArgumentsAndReturn / IndirectTargetsCompose, Dec 11
-        // club): both Boxes are allocated and co-exist, but
-        // context-insensitive points-to merges both sites into the
-        // frontier pointer value, and the pass used to dedupe on
-        // (value, edge) -- 2 sites INSERTED, 1 FreeNode, the other
-        // object leaked at runtime, totality PASS.  Per-object
-        // accounting: each site frees its own allocation pointer
-        // when it dominates the frontier.  Adapted
-        // RecursiveFieldsAndPhi (int -> i64 so it TypeChecks) had
-        // the same shape in mode 1; mode 2 refined both Links.
+        // Per-object shared-free accounting (Cliff's
+        // FreshArgumentsAndReturn / IndirectTargetsCompose): both
+        // Boxes co-exist, but points-to merges them into the frontier
+        // value, so deduping on (value, edge) credited one free to
+        // both and leaked the other under a totality PASS.  Each site
+        // now frees its own allocation pointer.  Adapted
+        // RecursiveFieldsAndPhi had the same shape in mode 1.
         String box = """
             struct Box {
                 i64 x;

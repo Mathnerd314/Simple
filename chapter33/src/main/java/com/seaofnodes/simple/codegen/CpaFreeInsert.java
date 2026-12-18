@@ -6,71 +6,37 @@ import com.seaofnodes.simple.type.*;
 import java.nio.file.*;
 import java.util.*;
 
-/** Free insertion on top of the CpaFree analysis, with Allan's totality
+/** Free insertion on top of the CpaFree analysis, under Allan's totality
  *  invariant: EVERY allocation is eventually freed -- no path may leak.
  *
- *  <h2>Modes (a refinement, not two passes)</h2>
- *  <ul>
- *  <li><b>Mode 1 (MODE_HEAP_FREE, default): the main pass.</b> Purely heap
- *      allocation + inserted free calls. Every allocation stays a NewNode
- *      -&gt; CALLOC, and every site gets a FreeNode spliced into the control
- *      + memory chains at its CPA frontier (the first CFG edge where
- *      may-use goes true -&gt; false), or right after the allocation if it
- *      is never used. No stack/region allocation in this mode. This mode
- *      is the correctness baseline.</li>
- *  <li><b>Mode 2 (MODE_STACK_REGION): the optimizing pass, a REFINEMENT
- *      of mode 1.</b> It USES the mode-1 free analysis to decide stack /
- *      region allocation: a site is eligible for a fixed frame slot /
- *      caller region / frame region / iteration region / open tip ONLY if
- *      the mode-1 analysis already placed a free for it (a frontier in
- *      its own function, or a proved lifetime ending at a frame/region
- *      boundary). The free's position + liveness proof are what authorize
- *      replacing heap+free with stack/region. The optimizing pass never
- *      invents a stack/region decision the free analysis did not already
- *      support; if it cannot prove it from the free analysis, the site
- *      stays heap+free. In this version the refinement is recorded as a
- *      reclamation (frame/region exit) and the FreeNode is simply not
- *      inserted -- the actual stack/region lowering of the NewNode is not
- *      yet implemented, so mode 2's measurable effect is the FreeNode
- *      count, which must be strictly smaller than mode 1's.</li>
- *  </ul>
+ *  Mode 1 (MODE_HEAP_FREE) is the main pass: every site stays heap and
+ *  gets a FreeNode at its frontier -- the first point of non-use, the CFG
+ *  edge where may-use goes true -> false -- or right after the allocation
+ *  if it is never used.  Mode 2 (MODE_STACK_REGION) is a refinement of
+ *  mode 1, not a second analysis: a site is stack/region-eligible only
+ *  where the mode-1 free proof already placed a free (or proved death at
+ *  a frame/region boundary); the refinement is recorded as a reclamation
+ *  at that boundary and the FreeNode is not inserted.  The stack/region
+ *  lowering itself is not implemented yet, so mode 2's measurable effect
+ *  is a strictly smaller FreeNode count.
  *
- *  <h2>Totality checker</h2>
- *  After insertion, for every NewNode site, on every control path from
- *  its allocation (CFG, including loop backedges and all exits): either
- *  (a) a FreeNode for that object occurs before the path ends, or (b) a
- *  recorded frame/region reclamation covering it occurs, or (c) the site
- *  was decided UNSUPPORTED and the compiler errored (no program emitted
- *  -- reported as a LEAK verdict here, since this driver does not abort
- *  the whole program for one site), or (d) the site was decided RETAINED
- *  -- it escapes to an unknown/native/static retention boundary, so no
- *  free is inserted and totality reports a named RETAINED failure rather
- *  than passing on a speculative free, or (e) the site's only covering
- *  free is a shared free of a merged value credited to sites that can
- *  co-exist -- one runtime free cannot cover two objects, so totality
- *  reports a named SHARED-FREE failure (see auditSharedFrees), or (f)
- *  the site is an element of a residualized copies-in-container
- *  container: guarded frees under a synthesized counter==0 test at
- *  each abandonmentTransition, verified structurally as
- *  RESIDUALIZED-TOTAL (see residualizeContainers). No path
- *  may reach Stop/Return with a heap object still live and unfreed.
- *  The checker also verifies no
- *  FreeNode occurs before the last may-use (the frontier property, read
- *  back off CpaFree's may-use map) and no object is freed twice on any
- *  path (per-instance: a second free is only legal after a fresh
- *  allocation of the same site, e.g. the next loop iteration).
+ *  Totality checker: for every site, every control path from its
+ *  allocation (loop backedges and all exits included) must pass a
+ *  covering FreeNode or recorded reclamation before it ends, no free may
+ *  precede the last may-use, and no object may be freed twice per
+ *  instance.  Three verdicts are named failures rather than passes:
+ *  UNSUPPORTED (no lifetime proof), RETAINED (escapes to an unknown/
+ *  native/static retention boundary; a frontier free would speculate
+ *  the other side does not retain), and SHARED-FREE (one free of a
+ *  merged value credited to sites that can co-exist; see
+ *  auditSharedFrees).  Residualized container elements (see
+ *  residualizeContainers) are verified structurally as
+ *  RESIDUALIZED-TOTAL: their guarded counter==0 frees are per-instance
+ *  facts the path checker cannot see.
  *
- *  <h2>What this pass does NOT do</h2>
- *  It does not modify PointsTo, the parser, or any other phase; it
- *  only adds FreeNodes (and their CallEnd/CProj/Proj) and rewires control
- *  + memory inputs. It does not insert frees across functions: frontier
- *  edges in a callee (uses of a parameter that points to the site) are
- *  not insertion points -- the free belongs in the allocating function,
- *  after the call returns. Array .del() sites are left alone (the user
- *  call owns them). Note: try2 has no array .del() at all --
- *  Intrinsic.arrayDelete was removed with the old deletion machinery --
- *  so the FREE_AT_DEL branch in CpaFree is currently unreachable here;
- *  it is retained in case .del() returns.
+ *  Frees are never inserted in a callee: a frontier edge there is a use
+ *  of a parameter, and the free belongs in the allocating function,
+ *  after the call returns.
  */
 public final class CpaFreeInsert {
 
@@ -120,7 +86,7 @@ public final class CpaFreeInsert {
         public final CpaFree.Decision decision;
         public final PointsTo.Site site;
         public final List<InsertedFree> frees = new ArrayList<>();
-        public String status;             // INSERTED | REFINED | UNSUPPORTED | RETAINED | FREE_AT_DEL | SKIPPED | LEAK
+        public String status;             // INSERTED | REFINED | UNSUPPORTED | RETAINED | RESIDUALIZED | SKIPPED | LEAK
         public List<CFGNode> reclamation; // mode-2 boundary blocks (null unless REFINED)
         public String reclamationNote;
         public boolean factoryReturned;   // site is returned from a non-main function
@@ -730,55 +696,39 @@ public final class CpaFreeInsert {
         return n;
     }
 
-    // The main function is the entry FunNode reached from the program
-    // Start. NOTE: do NOT test `in(1) instanceof StartNode` -- a
-    // StartCUNode (the entry of every top-level function) extends
-    // StartNode, so that test matches make_noInline too. CpaFree's own
-    // inMainFun has this flaw; it is left as is here to avoid changing
-    // its decision table, but this pass must distinguish main correctly.
+    // The entry FunNode, reached from the program Start.  Not
+    // `in(1) instanceof StartNode`: StartCUNode extends StartNode, so
+    // that test also matches every top-level function.  (CpaFree's
+    // inMainFun has that flaw; fixing it would change its decision
+    // table, so it stays.)
     private boolean isMainFun(FunNode f) {
         return f!=null && f.in(1)==_code._start;
     }
 
-    // Shared-free accounting, per OBJECT not per site. The pointer
-    // ptrForEdge hands insertion is the nearest use operand, and
-    // context-insensitive points-to merges sites into it: in Cliff's
-    // FreshArgumentsAndReturn both Boxes flow through pass/read, so
-    // both sites' frontier pointer is the second read's argument,
-    // whose points-to is {Box1, Box2} but which denotes Box2 alone at
-    // runtime. Deduping on (value, edge) and crediting that one
-    // FreeNode to both sites therefore leaked Box1 while totality
-    // passed -- the old comment here claimed sharing sites denote
-    // the same runtime object, which is exactly backwards when the
-    // sites co-exist: distinct NewNodes that both executed are
-    // distinct objects, and one free covers one of them.
-    //
-    // The dedup is still right when the sharing sites cannot
-    // co-exist -- exclusive-branch Phi arms, or factory sites whose
-    // one returned object is the call-result value -- because then
-    // the merged value denotes the only object there is, and freeing
-    // it once per site would be a multi-free. So insertion prefers
-    // the site's OWN pointer (ownPtrIfMerged) whenever the merged
-    // value is not needed to name the object, and auditSharedFrees
-    // makes totality fail by name for the sharing that remains
-    // unsound. Keyed by pointer value, then edge text ("from->to",
-    // or "fallback@<block>" for the end-of-block fallback).
+    // Shared-free accounting, per OBJECT not per site.  The frontier
+    // pointer is the nearest use operand, and context-insensitive
+    // points-to merges sites into it: the merged value denotes at most
+    // one of those objects at runtime, so deduping on (value, edge) and
+    // crediting one FreeNode to every merged site leaks the others.
+    // Sharing is sound only when the sites cannot co-exist (exclusive
+    // Phi arms, one factory object), where the merged value names the
+    // only object there is.  So insertion prefers the site's own
+    // pointer (ownPtrIfMerged) whenever it can name the object, and
+    // auditSharedFrees fails totality by name (SHARED-FREE) for the
+    // sharing that remains unsound.  Keyed by pointer value, then edge
+    // text ("from->to", or "fallback@<block>" for the fallback).
     private final Map<Node,Map<String,InsertedFree>> _sharedFrees = new IdentityHashMap<>();
 
     /** The site's own allocation pointer, when freeing the merged
-     *  frontier value {@code ptr} would under-cover: ptr's points-to
-     *  contains this site AND others (so at runtime ptr denotes at
-     *  most one of those objects, not necessarily this site's), while
-     *  the site's own Proj0 names this site's object exactly and
-     *  dominates every candidate free block (so the object was
-     *  definitely allocated on every path to the free, in the free's
-     *  own function -- a factory site's Proj0 never dominates a
-     *  caller free, and a branch allocation's Proj0 never dominates
-     *  the join, which is what keeps the sound sharing cases shared).
-     *  Timing needs no extra proof: the free point is this site's
-     *  frontier, chosen because may-use of the site is false after
-     *  it, whichever pointer names the object. Null when the merged
-     *  value must be freed as-is. */
+     *  frontier value {@code ptr} would under-cover: ptr points to
+     *  several sites (so it denotes at most one of their objects),
+     *  while the site's own Proj0 names exactly this object and
+     *  dominates every candidate free block.  Dominance is the whole
+     *  placement proof: a factory site's Proj0 never dominates a caller
+     *  free and a branch allocation's never dominates the join, which
+     *  keeps the sound sharing cases shared; timing needs no extra
+     *  proof, since the free point is this site's frontier either way.
+     *  Null when the merged value must be freed as-is. */
     private Node ownPtrIfMerged(PointsTo.Site site, NewNode nnn, Node ptr,
                                 CFGNode... freeBlocks) {
         if( ptr==null ) return null;
@@ -800,9 +750,7 @@ public final class CpaFreeInsert {
         return own;
     }
 
-    /** Annotate records an own-pointer insertion just added, so the
-     *  driver output shows why this site did not share the merged
-     *  value's free. */
+    // Say in the record why this site did not share the merged free.
     private void noteOwnPtr(SiteRecord rec, int before, Node merged, Node own) {
         for( int i=before; i<rec.frees.size(); i++ ) {
             InsertedFree f = rec.frees.get(i);
@@ -820,6 +768,33 @@ public final class CpaFreeInsert {
     // loop backedge, on every use block).
     private final Map<Integer,int[]> _stmtGate = new HashMap<>();
 
+    // Insert a free for this site at one placement, deduped per
+    // (pointer value, key): a second site freeing the same value at
+    // the same point shares the first FreeNode instead of double-
+    // freeing it.  The own-pointer preference runs first, so sharing
+    // only remains where the merged value must name the object.
+    private void insertShared(SiteRecord rec, CpaFree.Decision d, Node ptr,
+                              Node own, String key, String label,
+                              String sharedDetail, Runnable insert) {
+        Node merged = ptr;
+        if( own!=null ) ptr = own;
+        Map<String,InsertedFree> byKey =
+            _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
+        InsertedFree shared = byKey.get(key);
+        if( shared!=null ) {
+            rec.frees.add(new InsertedFree(d, shared.free, ptr, label,
+                "INSERTED", sharedDetail, shared.afterBlock));
+            return;
+        }
+        int before = rec.frees.size();
+        insert.run();
+        if( own!=null ) noteOwnPtr(rec, before, merged, own);
+        if( rec.frees.size()>before ) {
+            InsertedFree added = rec.frees.get(rec.frees.size()-1);
+            if( added.status.equals("INSERTED") ) byKey.put(key, added);
+        }
+    }
+
     private void insertSharedOnEdge(SiteRecord rec, PointsTo.Site site, NewNode nnn,
                                     CpaFree.Decision d, Edge e, Node ptr) {
         insertSharedOnEdge(rec, site, nnn, d, e, ptr, ADV_BUDGET);
@@ -830,158 +805,105 @@ public final class CpaFreeInsert {
         Node own = ownPtrIfMerged(site, nnn, ptr,
             e.from()==null ? null : headOf(e.from()),
             e.to()==null ? null : headOf(e.to()));
-        Node merged = ptr;
-        if( own!=null ) ptr = own;
-        Map<String,InsertedFree> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
-        InsertedFree shared = byEdge.get(e.text());
-        if( shared!=null ) {
-            rec.frees.add(new InsertedFree(d, shared.free, ptr, e.text(), "INSERTED",
-                "shared free at edge "+e.text()+" (first inserted for this value)", shared.afterBlock));
-            return;
-        }
-        int before = rec.frees.size();
-        insertOnEdge(rec, site, nnn, d, e.from(), e.to(), e.text(), ptr, advBudget);
-        if( own!=null ) noteOwnPtr(rec, before, merged, own);
-        if( rec.frees.size()>before ) {
-            InsertedFree added = rec.frees.get(rec.frees.size()-1);
-            if( added.status.equals("INSERTED") ) byEdge.put(e.text(), added);
-        }
+        Node freePtr = own!=null ? own : ptr;
+        insertShared(rec, d, ptr, own, e.text(), e.text(),
+            "shared free at edge "+e.text()+" (first inserted for this value)",
+            () -> insertOnEdge(rec, site, nnn, d, e.from(), e.to(),
+                               e.text(), freePtr, advBudget));
     }
 
     private void insertSharedAtBlockEnd(SiteRecord rec, PointsTo.Site site, NewNode nnn,
                                         CpaFree.Decision d, CFGNode B, Node M, Node ptr, String label) {
         Node own = ownPtrIfMerged(site, nnn, ptr, B==null ? null : headOf(B));
-        Node merged = ptr;
-        if( own!=null ) ptr = own;
+        Node freePtr = own!=null ? own : ptr;
         String key = "fallback@" + (B==null ? -1 : B._nid);
-        Map<String,InsertedFree> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
-        InsertedFree shared = byEdge.get(key);
-        if( shared!=null ) {
-            rec.frees.add(new InsertedFree(d, shared.free, ptr, label, "INSERTED",
-                "shared fallback free (first inserted for this value)", shared.afterBlock));
-            return;
-        }
-        int before = rec.frees.size();
-        insertAtBlockEnd(rec, site, nnn, d, B, M, ptr, label);
-        if( own!=null ) noteOwnPtr(rec, before, merged, own);
-        if( rec.frees.size()>before ) {
-            InsertedFree added = rec.frees.get(rec.frees.size()-1);
-            if( added.status.equals("INSERTED") ) byEdge.put(key, added);
-        }
+        insertShared(rec, d, ptr, own, key, label,
+            "shared fallback free (first inserted for this value)",
+            () -> insertAtBlockEnd(rec, site, nnn, d, B, M, freePtr, label));
     }
 
     // ---- insertion ----------------------------------------------------
 
     // ---- residualization: copies-in-container counter checks --------
     //
-    // Allan's copies-in-this-container theory, residualized. The
-    // per-site frontier analysis cannot free the elements of a
-    // container that is mutated in a loop (personarray.smp: random
-    // overwrite-with-new vs copy-from-another-cell, print every step):
-    // site-level may-use stays true through the whole loop, so no
-    // overwrite store is ever a true->false frontier edge, and the
-    // only frontier (the final print loop's exit) has no pointer that
-    // names the survivors. The missing fact is per-INSTANCE
-    // multiplicity in one container -- copiesInContainer, 0/1/many --
-    // which is a runtime fact at each container mutation, not a
-    // static fact at a CFG edge. So the pass residualizes the check
-    // into the IR, exactly where the multiplicity changes:
+    // Allan's copies-in-this-container theory, residualized.  For a
+    // container mutated in a loop (personarray.smp: random overwrite
+    // vs copy-from-another-cell), site-level may-use stays true through
+    // the loop, so no overwrite store is a frontier edge and the
+    // frontier cannot free the elements.  The missing fact --
+    // copiesInContainer, how many cells name this instance -- is a
+    // runtime multiplicity, so the check is residualized into the IR
+    // where the multiplicity changes:
     //
-    //   copy-in of a fresh element:   p->copiesInContainer = 1;
-    //   copy-in of a loaded element:  if (p) p->copiesInContainer++;
-    //   abandonmentTransition (a store overwriting a cell, or the
-    //   terminal traversal abandoning each cell after its last use):
-    //       old = people[cell];
+    //   fresh copy-in:   p->copiesInContainer = 1;
+    //   copy copy-in:    if (p) p->copiesInContainer++;
+    //   abandonmentTransition (cell overwrite, or the terminal
+    //   traversal abandoning each cell after its last use):
     //       if (old && --old->copiesInContainer == 0) free(old);
-    //       people[cell] = incoming;
     //
-    // Increment-before-decrement makes a self-copy (src == cell) a
-    // no-op net, never a transient zero. The counter is a synthesized
-    // i64 field appended to the element struct (same class alias as
-    // the existing fields, so it rides the existing memory slice
-    // discipline; allocation size grows by one word). Every guarded
-    // free fires exactly once per object: the counter starts at 1,
-    // counts the cells naming the object, and the transition that
-    // takes it to 0 is by construction the destruction of the last
-    // copy -- after it, no cell names the object, and (scoped
-    // pattern, below) nothing else can name it either, so it can
-    // never be used again and never freed twice. Survivors reach 0
-    // in the terminal traversal, cell by cell; a survivor in k cells
-    // is decremented k times and freed at the last one.
+    // Increment-before-decrement makes a self-copy net zero, never a
+    // transient 0.  The counter is a synthesized i64 field appended to
+    // the element struct under the class alias (allocation grows one
+    // word), so it rides the existing memory-slice discipline.  It
+    // starts at 1 and counts the cells naming the object, so the
+    // transition taking it to 0 destroys the last copy: that free
+    // fires exactly once per object, and survivors reach 0 cell by
+    // cell in the terminal traversal.
     //
-    // SCOPE (why so narrow): this is the container pattern, not a
-    // general multiplicity analysis. Detection requires, all in one
-    // function: a fresh array container whose pointer is used only by
-    // element stores/loads (and the length store); element sites of
-    // one struct type whose fresh pointers flow only into container
-    // stores (plus constructor-init wrappers); every container store
-    // storing a fresh element, a container load (copy), or null;
-    // every container load used only as a copy source or a guarded
-    // scalar-field read (the print use) -- no element escapes to a
-    // call, a return, another container, or a field; at least one
-    // store in a loop (the abandonment that needs residualizing);
-    // and a terminal traversal: a guarded container load in a loop
-    // from which no container store is reachable (each cell copy is
-    // abandoned after that read). Anything outside that shape is
-    // left to the frontier analysis / region refinement exactly as
-    // before -- in particular this must not fire on TicTacToe/sys,
-    // where elements escape through calls. Mode 1 only: mode 2's
-    // FRAME_REGION refinement already reclaims these sites at frame
-    // exit (retention, not free-on-last-instance); residualization
-    // is the mode-1 heap+free mechanism that makes the free exact.
+    // Scope is deliberately narrow -- this is the container pattern,
+    // not a general multiplicity analysis.  Detection requires, in one
+    // function: a fresh array used only by element stores/loads (and
+    // the length store); element sites of one word-field struct whose
+    // fresh pointers flow only into container stores; every store
+    // storing a fresh element, a container load, or null; every load
+    // a copy source or a guarded scalar-field read (no element escapes
+    // to a call, return, other container, or field); a store in a
+    // loop; and a terminal traversal (guarded load in a loop, no
+    // container store reachable from it).  Outside that shape the
+    // frontier/region analysis decides as before -- in particular this
+    // must not fire on TicTacToe/sys, where elements escape through
+    // calls.  Mode 1 only: mode 2 already reclaims these sites by
+    // FRAME_REGION retention to frame exit.
     //
-    // Memory threading: synthesized counter loads/stores are pinned
-    // by control to the block they must execute in (the store's arm,
-    // the guard arm, the merge), take the function's bulk mem parm
-    // (alias 1, so the store alias assert holds for the class alias),
-    // and the guarded FreeNode takes the counter store as its mem
-    // input, ordering free after decrement. The cell store's control
-    // moves to the transition's merge Region, so it executes after
-    // the old-occupant load and the guarded free. Slice Phis are not
-    // rewired: the counter shares the element class alias, whose
-    // slice type already reads i64, and every counter access is
-    // control-pinned, so scheduling cannot move it across the
-    // transition it belongs to. threadFreeMem/auditSharedFrees skip
-    // residualized frees: their mem is already threaded by
-    // construction, and one guarded free credited to several element
-    // sites is the mechanism (it frees whichever site's instance hit
-    // zero), not the shared-free unsoundness the audit names.
-    //
-    // Totality: the path-coverage checker cannot verify a guarded
-    // free (coverage, free-before-use and double-free are all
-    // per-instance counter facts, invisible per site), so
-    // residualized sites get a named RESIDUALIZED-TOTAL verdict from
-    // structural verification of the transition discipline (every
-    // container store has its abandonmentTransition, every copy-in
-    // its increment/init, a terminal traversal exists, guarded frees
-    // match transitions+traversals) -- not a faked path-coverage
-    // PASS. The runtime half of the evidence is Eval2: the counter
-    // logic executes and the program result is unchanged.
+    // Synthesized counter accesses are control-pinned to their
+    // transition block and take the bulk mem parm (alias 1); the
+    // guarded free takes the counter store as mem, ordering it after
+    // the decrement.  Slice Phis are not rewired: the counter shares
+    // the class alias and every access is control-pinned, so scheduling
+    // cannot move one across its transition.  threadFreeMem and
+    // auditSharedFrees skip residualized frees -- their mem is threaded
+    // by construction, and one guarded free credited to several
+    // element sites is the mechanism, not shared-free unsoundness.
+    // Totality is the named RESIDUALIZED-TOTAL verdict from structural
+    // verification of the transition discipline (checkTotality), not
+    // path coverage: coverage and double-free here are per-instance
+    // counter facts.  Eval2 executing the counter logic with the
+    // program result unchanged is the runtime half of the evidence.
 
     /** One detected container + its residualized transitions. */
     private static final class ResidualPlan {
-        NewNode container;
-        Node containerPtr;
-        FunNode fun;
-        String elemName;
-        int alias;
-        long counterOff;
-        final List<NewNode> elementSites = new ArrayList<>();
-        final List<FreeNode> guardedFrees = new ArrayList<>();
-        final Map<FreeNode,CFGNode> mergeOf = new IdentityHashMap<>();
-        int containerStores, freshIns, copyIns, abandonments, terminalTraversals;
-        final List<LoadNode> terminalLoads = new ArrayList<>();
+        NewNode _container;
+        Node _containerPtr;
+        FunNode _fun;
+        String _elemName;
+        int _alias;
+        long _counterOff;
+        final List<NewNode> _elementSites = new ArrayList<>();
+        final List<FreeNode> _guardedFrees = new ArrayList<>();
+        final Map<FreeNode,CFGNode> _mergeOf = new IdentityHashMap<>();
+        int _containerStores, _freshIns, _copyIns, _abandonments, _terminalTraversals;
+        final List<LoadNode> _terminalLoads = new ArrayList<>();
         String summary() {
-            return "RESIDUALIZED container new#" + container._nid
-                + " (" + elemName + " copiesInContainer): "
-                + containerStores + " container store(s) ["
-                + freshIns + " fresh copy-in (counter=1), "
-                + copyIns + " copy copy-in (counter++)], "
-                + abandonments + " abandonmentTransition(s) "
+            return "RESIDUALIZED container new#" + _container._nid
+                + " (" + _elemName + " copiesInContainer): "
+                + _containerStores + " container store(s) ["
+                + _freshIns + " fresh copy-in (counter=1), "
+                + _copyIns + " copy copy-in (counter++)], "
+                + _abandonments + " abandonmentTransition(s) "
                 + "(--old->copiesInContainer==0 ? free(old)), "
-                + terminalTraversals + " terminal traversal(s), "
-                + guardedFrees.size() + " guarded FreeNode(s) in graph; "
-                + "element sites " + elementSites.stream()
+                + _terminalTraversals + " terminal traversal(s), "
+                + _guardedFrees.size() + " guarded FreeNode(s) in graph; "
+                + "element sites " + _elementSites.stream()
                     .map(n -> "new#" + n._nid).toList();
         }
     }
@@ -1001,12 +923,23 @@ public final class CpaFreeInsert {
             // is appended to the struct, so a second container of the
             // same element type would double-count. Refuse, scoped.
             boolean clash = _residualPlans.stream()
-                .anyMatch(p -> p.elemName.equals(plan.elemName));
+                .anyMatch(p -> p._elemName.equals(plan._elemName));
             if( clash ) continue;
             applyResidualPlan(plan);
             _residualPlans.add(plan);
-            for( NewNode e : plan.elementSites )
+            for( NewNode e : plan._elementSites )
                 _residualBySite.put(e._nid, plan);
+        }
+    }
+
+    /** Element stores and loads of one container pointer. */
+    private void containerAccesses(Node containerPtr,
+            List<StoreNode> stores, List<LoadNode> loads) {
+        for( Node n : _all ) {
+            if( n instanceof StoreNode st && st.ptr()==containerPtr
+                    && "[]".equals(st._name) ) stores.add(st);
+            if( n instanceof LoadNode ld && ld.ptr()==containerPtr
+                    && "[]".equals(ld._name) ) loads.add(ld);
         }
     }
 
@@ -1031,12 +964,7 @@ public final class CpaFreeInsert {
 
         List<StoreNode> stores = new ArrayList<>();
         List<LoadNode> loads = new ArrayList<>();
-        for( Node n : _all ) {
-            if( n instanceof StoreNode st && st.ptr()==containerPtr
-                    && "[]".equals(st._name) ) stores.add(st);
-            if( n instanceof LoadNode ld && ld.ptr()==containerPtr
-                    && "[]".equals(ld._name) ) loads.add(ld);
-        }
+        containerAccesses(containerPtr, stores, loads);
         if( stores.size()<2 || loads.isEmpty() ) return null;
         // Container pointer used only by element stores/loads, the
         // length store, and memory-join self inputs.
@@ -1050,10 +978,10 @@ public final class CpaFreeInsert {
         // function, not retained/unsupported (an escaping element is
         // exactly what the counter cannot account for).
         ResidualPlan plan = new ResidualPlan();
-        plan.container = ary; plan.containerPtr = containerPtr;
-        plan.fun = fun; plan.elemName = elem._name;
-        plan.alias = elem._fields[0]._alias;
-        plan.counterOff = 8L * elem._fields.length;
+        plan._container = ary; plan._containerPtr = containerPtr;
+        plan._fun = fun; plan._elemName = elem._name;
+        plan._alias = elem._fields[0]._alias;
+        plan._counterOff = 8L * elem._fields.length;
         Map<Node,NewNode> freshPtr = new IdentityHashMap<>();
         for( CpaFree.Decision d : _cpa.decisions() ) {
             if( !(d.site instanceof NewNode e) || e._ts.isAry() ) continue;
@@ -1065,10 +993,10 @@ public final class CpaFreeInsert {
             if( !(e.in(1) instanceof ConstantNode sz)
                     || !(sz._type instanceof TypeInteger szi)
                     || !szi.isConstant() ) return null;
-            plan.elementSites.add(e);
+            plan._elementSites.add(e);
             freshPtr.put(ptrFor(e), e);
         }
-        if( plan.elementSites.isEmpty() ) return null;
+        if( plan._elementSites.isEmpty() ) return null;
         // Fresh pointers flow only into container stores, constructor
         // wrappers, and memory-join self inputs.
         for( Node fp : freshPtr.keySet() )
@@ -1093,7 +1021,7 @@ public final class CpaFreeInsert {
             else if( v!=null && v._type==Type.NIL ) {}
             else return null;
         }
-        if( !storeInLoop || freshSeen.size()!=plan.elementSites.size() )
+        if( !storeInLoop || freshSeen.size()!=plan._elementSites.size() )
             return null;
         // Every load: copy source, or guarded scalar-field read.
         // Terminal traversal: guarded read in a loop, no container
@@ -1124,14 +1052,15 @@ public final class CpaFreeInsert {
             if( guardedRead && inLoop(b) ) {
                 boolean storeReachable = stores.stream().anyMatch(st ->
                     reaches(b, (CFGNode)st.in(0)));
-                if( !storeReachable ) { terminal++; plan.terminalLoads.add(ld); }
+                if( !storeReachable ) { terminal++; plan._terminalLoads.add(ld); }
             }
         }
         if( terminal==0 ) return null;
-        plan.containerStores = stores.size();
-        plan.terminalTraversals = terminal;
-        // Stash the classified nodes for apply via thread-locals of
-        // the plan: recomputed there from the same predicates.
+        plan._containerStores = stores.size();
+        plan._terminalTraversals = terminal;
+        // applyResidualPlan rescans with the same predicates; only
+        // the terminal loads are carried over (identified here, over
+        // the pre-splice CFG).
         return plan;
     }
 
@@ -1161,14 +1090,14 @@ public final class CpaFreeInsert {
         Set<Type> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<TypeStruct> variants = Collections.newSetFromMap(new IdentityHashMap<>());
         for( Node n : _all ) {
-            collectStructVariants(n._type, plan.elemName, seen, variants);
+            collectStructVariants(n._type, plan._elemName, seen, variants);
             if( n instanceof NewNode nn )
-                collectStructVariants(nn._ts, plan.elemName, seen, variants);
+                collectStructVariants(nn._ts, plan._elemName, seen, variants);
         }
-        Type declared = com.seaofnodes.simple.parser.Parser.TYPES.get(plan.elemName);
-        collectStructVariants(declared, plan.elemName, seen, variants);
+        Type declared = com.seaofnodes.simple.parser.Parser.TYPES.get(plan._elemName);
+        collectStructVariants(declared, plan._elemName, seen, variants);
         Field counter = Field.make("copiesInContainer",
-            TypeInteger.BOT, plan.alias, false);
+            TypeInteger.BOT, plan._alias, false);
         for( TypeStruct ts : variants ) {
             if( ts.field("copiesInContainer")!=null ) continue;
             Field[] flds = Arrays.copyOf(ts._fields, ts._fields.length+1);
@@ -1179,7 +1108,7 @@ public final class CpaFreeInsert {
         // any constructor-body allocation of the same struct.
         for( Node n : _all ) {
             if( n instanceof NewNode nn && !nn._ts.isAry()
-                    && nn._ts._name.equals(plan.elemName)
+                    && nn._ts._name.equals(plan._elemName)
                     && nn.in(1) instanceof ConstantNode sz
                     && sz._type instanceof TypeInteger szi && szi.isConstant() )
                 nn.setDef(1, _code.con(szi.value()+8));
@@ -1196,7 +1125,7 @@ public final class CpaFreeInsert {
 
     /** Bulk mem parm of the plan's function (alias 1). */
     private Node bulkMem(ResidualPlan plan) {
-        for( Node o : plan.fun._outputs )
+        for( Node o : plan._fun._outputs )
             if( o instanceof ParmNode p && p._type instanceof TypeMem tm
                     && tm._alias==1 ) return p;
         return null;
@@ -1207,8 +1136,8 @@ public final class CpaFreeInsert {
     }
 
     private Node counterLoad(ResidualPlan plan, Node ctrl, Node mem, Node ptr) {
-        return new LoadNode(null, "copiesInContainer", plan.alias,
-            ctrl, mem, ptr, _code.con(plan.counterOff)).init();
+        return new LoadNode(null, "copiesInContainer", plan._alias,
+            ctrl, mem, ptr, _code.con(plan._counterOff)).init();
     }
 
     private Node counterStore(ResidualPlan plan, Node ctrl, Node ptr, Node val) {
@@ -1219,9 +1148,9 @@ public final class CpaFreeInsert {
         // peephole, not init: idealize freezes the store width from
         // the declared field type (StoreNode.err asserts size>0
         // after FinalizeIR).
-        return new StoreNode(null, "copiesInContainer", plan.alias,
+        return new StoreNode(null, "copiesInContainer", plan._alias,
             TypeInteger.BOT, ctrl, bulkMem(plan), ptr,
-            _code.con(plan.counterOff), val, true).peephole();
+            _code.con(plan._counterOff), val, true).peephole();
     }
 
     /** A residualized guarded free under its counter==0 test. The
@@ -1229,7 +1158,7 @@ public final class CpaFreeInsert {
      *  decrement that authorized it. */
     private FreeNode residualizedCounterCheck(ResidualPlan plan,
             Node ctrl, Node mem, Node ptr, String note) {
-        FreeNode free = new FreeNode(plan.elementSites.get(0), ctrl, mem, ptr).init();
+        FreeNode free = new FreeNode(plan._elementSites.get(0), ctrl, mem, ptr).init();
         free._residualized = true;
         free._residualNote = note;
         CallEndNode cend = new CallEndNode(free,
@@ -1237,7 +1166,7 @@ public final class CpaFreeInsert {
         CProjNode ctrlOut = new CProjNode(cend, 0, ScopeNode.CTRL).init();
         if( ctrl instanceof CFGNode c ) cend._ltree = ctrlOut._ltree = c._ltree;
         new ProjNode(cend, 1, ScopeNode.MEM0).init();
-        plan.guardedFrees.add(free);
+        plan._guardedFrees.add(free);
         return free;
     }
 
@@ -1284,10 +1213,38 @@ public final class CpaFreeInsert {
         throw new IllegalStateException("residualized free has no ctrl out");
     }
 
+    /** One abandonment of a container copy: --ptr->copiesInContainer,
+     *  free at zero, spliced after arm.  The diamond merge is recorded
+     *  in _mergeOf; when succ is non-null its arm input is rewired to
+     *  the merge, else the caller chains an outer diamond off it (and
+     *  overwrites the _mergeOf entry with that outer merge).
+     *  antiDeps must execute before the counter==0 branch. */
+    private FreeNode abandonCopy(ResidualPlan plan, CFGNode arm, CFGNode succ,
+            Node ptr, Node decMem, String where, Node... antiDeps) {
+        Node cnt = counterLoad(plan, arm, decMem, ptr);
+        Node dec = new SubNode(cnt, _code.con(1), (byte)1).init();
+        Node decStore = counterStore(plan, arm, ptr, dec);
+        Node isZero = new BoolNode.EQ(dec, _code.con(0), (byte)1).init();
+        CFGNode[] dia = startDiamond(arm, isZero);
+        // The decrement store must execute on BOTH arms of the
+        // counter==0 test, not sink into the free arm (its only other
+        // use is the free's mem input): anti-dependence edge on the If
+        // (not the EQ: BoolNode.err checks every input).
+        dia[0].in(0).addDef(decStore);
+        for( Node dep : antiDeps ) dia[0].in(0).addDef(dep);
+        FreeNode free = residualizedCounterCheck(plan, dia[0],
+            decStore, ptr,
+            "copiesInContainer==0 at " + where + ", container new#"
+                + plan._container._nid);
+        finishDiamond(arm, succ, dia, freeCtrlOut(free));
+        plan._mergeOf.put(free, dia[2]);
+        return free;
+    }
+
     /** The abandonmentTransition for one container store: copy-in
-     *  accounting for the incoming value, then decrement-and-maybe-
-     *  free of the old occupant, then the store itself (its control
-     *  moves to the final merge, after the guarded free). */
+     *  accounting for the incoming value, then abandonment of the old
+     *  occupant, then the store itself (its control moves to the final
+     *  merge, after the guarded free). */
     private void residualizeStore(ResidualPlan plan, StoreNode st,
             Map<Node,NewNode> freshPtr, List<LoadNode> loads) {
         CFGNode b = (CFGNode)st.in(0);
@@ -1300,7 +1257,7 @@ public final class CpaFreeInsert {
         // never transiently reaches zero.
         if( freshPtr.containsKey(incoming) ) {
             initStore = counterStore(plan, b, incoming, _code.con(1));
-            plan.freshIns++;
+            plan._freshIns++;
         } else if( loads.contains(incoming) ) {
             CFGNode[] dia = startDiamond(cur, incoming);
             Node guard = new GuardNode(true, dia[0], incoming).init();
@@ -1308,84 +1265,58 @@ public final class CpaFreeInsert {
             Node inc = new AddNode(cnt, _code.con(1), (byte)1).init();
             Node incStore = counterStore(plan, dia[0], guard, inc);
             finishDiamond(cur, null, dia, dia[0]);
-            // Memory-chain the increment into the decrement load:
-            // the MemPhi pins the increment store to its guard arm
-            // (an unused store is never scheduled late, and its
-            // value input then never computes -- Eval2 NPE), and
-            // orders it before the decrement when src == cell.
-            decMem = new MemPhiNode(ScopeNode.memName(plan.alias),
-                plan.alias, dia[2], incStore, bulkMem(plan)).init();
+            // Memory-chain the increment into the decrement load: the
+            // MemPhi pins the increment store to its guard arm (an
+            // unused store is never scheduled late, and its value
+            // input then never computes -- Eval2 NPE), and orders it
+            // before the decrement when src == cell.
+            decMem = new MemPhiNode(ScopeNode.memName(plan._alias),
+                plan._alias, dia[2], incStore, bulkMem(plan)).init();
             cur = dia[2];
-            plan.copyIns++;
+            plan._copyIns++;
         }
-        // Abandonment: load the old occupant (same offset expression
-        // as the store, pre-store memory slice), decrement, free at
-        // zero. Null old occupant (initial fill) skips both.
+        // Abandon the old occupant (same offset expression as the
+        // store, pre-store memory slice).  Null (initial fill) skips.
         Node old = new LoadNode(null, "[]", st._alias, cur, st.mem(),
-            plan.containerPtr, st.off()).init();
+            plan._containerPtr, st.off()).init();
         CFGNode[] dia = startDiamond(cur, old);
         // Anti-dependence edge (the GCM anti_dep idiom): the fresh
         // counter init must execute in b, before the transition;
-        // without a use it is scheduled only by its ctrl slot and
-        // can sink past the branch.
+        // without a use it is scheduled only by its ctrl slot and can
+        // sink past the branch.
         if( initStore!=null ) dia[0].in(0).addDef(initStore);
         Node guard = new GuardNode(true, dia[0], old).init();
-        Node cnt = counterLoad(plan, dia[0], decMem, guard);
-        Node dec = new SubNode(cnt, _code.con(1), (byte)1).init();
-        Node decStore = counterStore(plan, dia[0], guard, dec);
-        Node isZero = new BoolNode.EQ(dec, _code.con(0), (byte)1).init();
-        CFGNode[] freeDia = startDiamond(dia[0], isZero);
-        // The decrement store must execute on BOTH arms of the
-        // counter==0 test, not sink into the free arm (its only
-        // other use is the free's mem input): anti-dependence edge
-        // on the If (not the EQ: BoolNode.err checks every input).
-        freeDia[0].in(0).addDef(decStore);
-        FreeNode free = residualizedCounterCheck(plan, freeDia[0],
-            decStore, guard,
-            "copiesInContainer==0 at abandonmentTransition, container new#"
-                + plan.container._nid);
-        finishDiamond(dia[0], null, freeDia, freeCtrlOut(free));
+        FreeNode free = abandonCopy(plan, dia[0], null, guard, decMem,
+            "abandonmentTransition");
         // succ's input is the store's original block b, not cur:
-        // chained diamonds (copy-in increment, then abandonment)
-        // hang off b, and the final merge replaces b's edge.
-        finishDiamond(b, succ, dia, freeDia[2]);
-        plan.mergeOf.put(free, dia[2]);
-        plan.abandonments++;
+        // chained diamonds (copy-in increment, then abandonment) hang
+        // off b, and the final merge replaces b's edge.
+        finishDiamond(b, succ, dia, plan._mergeOf.get(free));
+        plan._mergeOf.put(free, dia[2]);
+        plan._abandonments++;
         // The cell store executes after the transition.
         st.setDef(0, dia[2]);
     }
 
-    /** Terminal traversal abandonment: after the guarded read of a
-     *  cell, that cell's copy is abandoned -- decrement, free at
-     *  zero. A survivor in k cells is freed at its last cell. */
+    /** Terminal traversal: after the guarded read of a cell, that
+     *  cell's copy is abandoned.  A survivor in k cells is freed at
+     *  its last cell. */
     private void residualizeTerminal(ResidualPlan plan, LoadNode ld) {
         for( Node u : new ArrayList<>(ld._outputs) ) {
             if( !(u instanceof GuardNode g) ) continue;
             CFGNode arm = (CFGNode)g.in(0);
             CFGNode succ = spliceSuccessor(arm);
-            // Pin the guarded field reads to the arm block: the
-            // decrement/free diamond follows it, and a floating read
-            // must not sink past the free (scheduled-order).
+            // Pin the guarded field reads to the arm block, and order
+            // them before the counter==0 branch: a floating read must
+            // not sink past the guarded free (scheduled-order).
+            List<Node> reads = new ArrayList<>();
             for( Node gu : g._outputs )
-                if( gu instanceof LoadNode fld && fld.in(0)==null )
-                    fld.setDef(0, arm);
-            Node cnt = counterLoad(plan, arm, g);
-            Node dec = new SubNode(cnt, _code.con(1), (byte)1).init();
-            Node decStore = counterStore(plan, arm, g, dec);
-            Node isZero = new BoolNode.EQ(dec, _code.con(0), (byte)1).init();
-            CFGNode[] dia = startDiamond(arm, isZero);
-            // Decrement on both arms (see abandonmentTransition),
-            // and the guarded reads before the branch: a floating
-            // field load must not sink past the guarded free.
-            dia[0].in(0).addDef(decStore);
-            for( Node gu : g._outputs )
-                if( gu instanceof LoadNode fld ) dia[0].in(0).addDef(fld);
-            FreeNode free = residualizedCounterCheck(plan, dia[0],
-                decStore, g,
-                "copiesInContainer==0 at terminal traversal, container new#"
-                    + plan.container._nid);
-            finishDiamond(arm, succ, dia, freeCtrlOut(free));
-            plan.mergeOf.put(free, dia[2]);
+                if( gu instanceof LoadNode fld ) {
+                    if( fld.in(0)==null ) fld.setDef(0, arm);
+                    reads.add(fld);
+                }
+            abandonCopy(plan, arm, succ, g, bulkMem(plan),
+                "terminal traversal", reads.toArray(new Node[0]));
         }
     }
 
@@ -1394,19 +1325,12 @@ public final class CpaFreeInsert {
         List<StoreNode> stores = new ArrayList<>();
         List<LoadNode> loads = new ArrayList<>();
         Map<Node,NewNode> freshPtr = new IdentityHashMap<>();
-        for( NewNode e : plan.elementSites ) freshPtr.put(ptrFor(e), e);
-        for( Node n : _all ) {
-            if( n instanceof StoreNode st && st.ptr()==plan.containerPtr
-                    && "[]".equals(st._name) ) stores.add(st);
-            if( n instanceof LoadNode ld && ld.ptr()==plan.containerPtr
-                    && "[]".equals(ld._name) ) loads.add(ld);
-        }
+        for( NewNode e : plan._elementSites ) freshPtr.put(ptrFor(e), e);
+        containerAccesses(plan._containerPtr, stores, loads);
         stores.sort(Comparator.comparingInt(s -> s._nid));
         for( StoreNode st : stores )
             residualizeStore(plan, st, freshPtr, loads);
-        // Terminal traversals were identified in detection, over
-        // the pre-splice CFG.
-        for( LoadNode ld : plan.terminalLoads )
+        for( LoadNode ld : plan._terminalLoads )
             residualizeTerminal(plan, ld);
     }
 
@@ -1422,12 +1346,12 @@ public final class CpaFreeInsert {
             if( plan!=null ) {
                 rec.status = "RESIDUALIZED";
                 rec.reclamationNote = plan.summary();
-                for( FreeNode free : plan.guardedFrees ) {
+                for( FreeNode free : plan._guardedFrees ) {
                     InsertedFree f = new InsertedFree(d, free, free.in(2),
                         "residualized", "INSERTED",
                         "guarded free under copiesInContainer==0 ("
                             + free._residualNote + ")",
-                        plan.mergeOf.get(free));
+                        plan._mergeOf.get(free));
                     f.residualized = true;
                     rec.frees.add(f);
                 }
@@ -1444,43 +1368,22 @@ public final class CpaFreeInsert {
     /** Thread each inserted free into the memory chain of the uses
      *  it follows -- the anti-dependence half of free placement.
      *
-     *  <p>Insertion gives the free a mem input M (the edge mem) and
-     *  rewires downstream uses of M to its mem output (rewireMem,
-     *  with the 76a4ca49 dominance guard). That orders the free
-     *  against consumers of M, but memory in this IR is sliced by
-     *  alias: a load of Box.n consumes a precise slice (Join#3),
-     *  while the edge mem is typically a bulk MemPhi of a different
-     *  slice. The free is then not a writer of the load's slice, so
-     *  the load has no anti-dependence on it (MemOpNode.antiDeps
-     *  only finds writers consuming the load's mem), and
-     *  GlobalCodeMotion sinks the load into the after-free block --
-     *  its Phi use-block follows the spliced Region input there.
-     *  phiuse: free(b) in L252, t266=b->n in L377. Native code
-     *  would be use-after-free; the totality checker cannot see it
-     *  (CpaSchedCheck now can).
+     *  Insertion rewires consumers of the edge mem M to the free's mem
+     *  output, but memory is sliced by alias: a load consumes a precise
+     *  slice while M is typically a bulk MemPhi, so the load has no
+     *  anti-dependence on the free and GlobalCodeMotion sinks it into
+     *  the after-free block (phiuse: free(b) before t266=b->n -- a
+     *  use-after-free totality cannot see; CpaSchedCheck can).
      *
-     *  <p>Fix: the free's mem input becomes a MemJoin aggregating
-     *  M (bulk, input 1) with the alias slices of the site's uses
-     *  that execute before it -- a Load's mem slice, a Store's own
-     *  mem output -- for uses whose block dominates the free's
-     *  block (so the use runs on every path to the free, and the
-     *  slice value is available there; the slice's def block must
-     *  also dominate, the placeable() condition). The free is then
-     *  a writer consuming each such slice: antiDeps(load) includes
-     *  it, GCM raises the load's placement to the free's block, and
-     *  within the block the free (a CFGNode) schedules last. A
-     *  normal call gets this from the parser's bulk mem threading;
-     *  a spliced free must rebuild it per alias.
-     *
-     *  <p>Downstream rewiring is unchanged: memOut still replaces
-     *  M for the uses rewireMem already rewired, and the join is
-     *  only an input-side aggregate. Uses on sibling branches
-     *  (block does not dominate the free) are not aggregated --
-     *  their slice may not be defined on the free's path, the same
-     *  hazard the 76a4ca49 guard protects on the output side.
-     *  Call uses are not aggregated either: a call's mem is bulk,
-     *  and a frontier after the call already threads through its
-     *  mem output via memAtEdge. */
+     *  Fix: the free's mem input becomes a MemJoin aggregating M with
+     *  the alias slices of the site's uses that dominate the free (so
+     *  the slice is defined on every path to it -- the placeable()
+     *  condition), making the free a writer of those slices.  A normal
+     *  call gets this from the parser's bulk mem threading; a spliced
+     *  free must rebuild it per alias.  Sibling-branch uses are not
+     *  aggregated (their slice may be undefined on the free's path),
+     *  nor call uses (bulk mem; a frontier after the call already
+     *  threads through its mem output). */
     private void threadFreeMem() {
         // Unique frees -> sites sharing them (shared-free dedup).
         Map<FreeNode,List<SiteRecord>> byFree = new IdentityHashMap<>();
@@ -1491,7 +1394,12 @@ public final class CpaFreeInsert {
                     byFree.computeIfAbsent(f.free, k -> new ArrayList<>()).add(rec);
                     recsOf.computeIfAbsent(f.free, k -> new ArrayList<>()).add(f);
                 }
-        for( var e : byFree.entrySet() ) {
+        // Sorted by free nid: IdentityHashMap order would make join
+        // nids (and audit witnesses) churn with unrelated changes.
+        List<FreeNode> frees = new ArrayList<>(byFree.keySet());
+        frees.sort(Comparator.comparingInt(f -> f._nid));
+        for( FreeNode freeKey : frees ) {
+            var e = Map.entry(freeKey, byFree.get(freeKey));
             FreeNode free = e.getKey();
             if( !(free.in(0) instanceof CFGNode fc) ) continue;
             CFGNode fb = headOf(fc);
@@ -2015,24 +1923,17 @@ public final class CpaFreeInsert {
         CFGNode allocCfg = cfgOf(nnn);
         FunNode siteFun = allocCfg==null ? null : funOf(allocCfg);
 
-        // Frontier edges, split by construction into in-function edges
-        // and cross-function (caller) edges. The analysis's frontier is
-        // whole-program: a site whose object escapes via Return (directly,
-        // or stored into a field of a returned object, e.g. _grow's
-        // buffer) has its death in its CALLERS, not in its own function.
-        // The old code only ever tried in-function edges, and the CEGAR
-        // loop recovered caller edges as a *refinement* after a failed
-        // run. That is backwards: the frontier itself says where the
-        // object dies, so caller edges are tried by construction --
-        // first the in-function edges, then (only if none of them
-        // placed a free) the caller edges. Edges in a callee are still
-        // never insertion points: a frontier edge in a callee is a use
-        // of a parameter, and the free belongs in the caller after the
-        // call returns. Edges out of Start (2->X, function entries)
-        // are dropped as before: no pointer is in scope there.
-        // (CEGAR's crossFun knob is subsumed by this for site edges;
-        // it is retained for the factory-value path, which still gates
-        // on valueCrossFun.)
+        // Frontier edges, split into in-function and cross-function
+        // (caller) edges.  The frontier is whole-program: a site whose
+        // object escapes via Return (directly, or in a field of a
+        // returned object, e.g. _grow's buffer) dies in its CALLERS,
+        // so caller edges are tried by construction -- in-function
+        // first, then caller edges only if none placed a free.  Callee
+        // edges are never insertion points (a parameter use; the free
+        // belongs in the caller after the call returns), and edges out
+        // of Start are dropped: no pointer is in scope there.  (CEGAR's
+        // crossFun knob is subsumed for site edges; the factory-value
+        // path still gates on valueCrossFun.)
         Set<FunNode> callerSet = null;
         if( siteFun!=null ) {
             callerSet = new HashSet<>(transitiveCallers(siteFun));
@@ -2081,11 +1982,6 @@ public final class CpaFreeInsert {
             // totality reports this as a named RETAINED failure.
             rec.status = "RETAINED";
             rec.reclamationNote = "retained-no-free: " + d.reason;
-            return;
-        }
-        case "FREE_AT_DEL" -> {
-            rec.status = "FREE_AT_DEL";
-            rec.reclamationNote = "user .del() owns this site; no FreeNode inserted";
             return;
         }
         default -> {}
@@ -2162,10 +2058,8 @@ public final class CpaFreeInsert {
         }
         boolean anyInserted = rec.frees.stream().anyMatch(f -> f.status.equals("INSERTED"));
         if( !anyInserted && !crossEdges.isEmpty() ) {
-            // By construction, not by counterexample: no in-function
-            // edge placed a free, so the object outlives this function
-            // and its death is in a caller. Try the caller frontier
-            // edges (the CEGAR loop used to be the only route here).
+            // No in-function edge placed a free: the object outlives
+            // this function and its death is in a caller.
             for( Edge e : crossEdges ) {
                 if( claimedExit.contains(e.text()) ) {
                     rec.frees.add(new InsertedFree(d, null, null, e.text(), "SKIPPED",
@@ -2963,16 +2857,12 @@ public final class CpaFreeInsert {
         return memAtEdge(c, s, null);
     }
 
-    /** Same, with the end-of-predecessor-block mem as a 4th case (see
-     *  below): promoted from a CEGAR-gated refinement to an always-on
-     *  lookup -- `edgeKey` is retained for call-site compatibility and
-     *  no longer gates anything. */
+    /** Cases in order below; `edgeKey` ("siteNid:edgeText") keys the
+     *  phiPred-gated downstream lookup, case 5. */
     private Node memAtEdge(CFGNode c, CFGNode s, String edgeKey) {
-        // 0. CallEnd successor: the mem produced by the call (its mem
-        // Proj, idx1). This is the mem version a free placed just after
-        // the call must thread through -- previously such edges found
-        // no mem at all, because a CallEnd's outputs are Projs, not
-        // mem-using data nodes, so case 3 below never matched.
+        // 0. CallEnd successor: the call's mem Proj (idx1) -- a
+        // CallEnd's outputs are Projs, not mem-using data nodes, so
+        // case 3 can never match it.
         if( s instanceof CallEndNode ce ) {
             for( Node o : ce._outputs )
                 if( o instanceof ProjNode p && p._idx==1 ) return p;
@@ -2998,24 +2888,15 @@ public final class CpaFreeInsert {
                     Node m = o.in(1);
                     if( m!=null && cfgOf(m)!=S ) return m;
                 }
-                // try2: EscapeNode was removed from chapter33 (only
-                // GlobalEscapeNode remains, a different node); no
-                // per-store escape node can appear here, so this
-                // branch is dropped rather than ported.
             }
         }
-        // 4. The mem at the end of the predecessor block. The first
-        // three cases look at the successor; when the successor carries
-        // no mem input of its own, the edge's mem version is the last
-        // mem produced in the predecessor block. This used to be a
-        // CEGAR-gated refinement (memEdges); it is a sound lookup of a
-        // value the predecessor defines, so it is on by construction
-        // now -- placeable() below stays the guard that the mem (and
-        // the pointer) actually dominate the free's block. The CEGAR
-        // memEdges knob is retained but no longer gates anything.
-        // The lookup is successor-aware (see memAtEndOfBlock): the
-        // mem must be the version live on THIS edge, not the first
-        // successor Region's MemPhi input.
+        // 4. End-of-predecessor-block mem, successor-aware (see
+        // memAtEndOfBlock): the version live on THIS edge, not the
+        // first successor Region's MemPhi input.  A sound lookup of a
+        // value the predecessor defines; placeable() stays the guard
+        // that mem and pointer dominate the free's block.  (The CEGAR
+        // memEdges knob no longer gates it; it remains in Refinements
+        // for counterexample accounting.)
         // GCM-safety guard: never return a MemJoin of loop-head mem
         // partitions as an edge mem. Such a join (e.g. MemJoin#7567
         // at 7480->7482, joining the loop head's MemPhis) has no
@@ -3865,39 +3746,22 @@ public final class CpaFreeInsert {
 
     // ---- shared-free audit -------------------------------------------
     //
-    // Own-pointer preference (ownPtrIfMerged) splits the sharing
-    // that is placeable per object. What remains shared is sound
-    // only if the credited sites cannot co-exist at the free: one
-    // execution of free(merged) reclaims exactly one object, so if
-    // two credited objects can both be live there, at least one is
-    // uncovered no matter which one the value denotes -- and
-    // crediting both is the false pass this audit exists to kill.
-    // Co-existence is judged conservatively (a false SHARED-FREE
-    // failure is honest; a false pass is not):
-    //   - one site definitely allocated at the free (its allocation
-    //     block dominates the free block) and the other may have
-    //     allocated on some path to the free, or
-    //   - both allocations in one function with one dominating the
-    //     other (or the same block): whenever the dominated site
-    //     allocated, the other already had -- this catches two
-    //     sites allocated together inside one branch, neither of
-    //     which dominates the join free, and two sites in one
-    //     factory where only one object is returned.
-    // Exclusive-branch Phi arms satisfy neither (neither allocation
-    // dominates the other or the join), and factory sites in
-    // different functions satisfy neither, so the sound sharing
-    // those cases rely on is untouched.
+    // Own-pointer preference splits the sharing that is placeable per
+    // object.  What remains shared is sound only if the credited sites
+    // cannot co-exist at the free: one execution of free(merged)
+    // reclaims exactly one object, so crediting two live objects is
+    // the false pass this audit exists to kill.  Co-existence is
+    // judged conservatively (a false SHARED-FREE failure is honest; a
+    // false pass is not) -- see mayCoExist.  Exclusive-branch Phi arms
+    // and factory sites in different functions satisfy neither shape,
+    // so the sound sharing they rely on is untouched.
     //
-    // The second rule covers the partial split own-pointer
-    // preference can create: site A now frees its own pointer,
-    // site B still frees the merged value, and that value may
-    // denote A's object -- a double free on exactly the paths
-    // where it does, so B's free cannot be credited as covering B
-    // while A co-exists and is separately freed: the pass cannot
-    // prove the value denotes B rather than A. (Restricted to A
-    // having an own-pointer free, so a
-    // merged value whose points-to merely over-approximates a
-    // site covered some other way does not trip it.)
+    // Rule 2 is the partial split own-pointer preference can create:
+    // A frees its own pointer, B still frees the merged value, and
+    // that value may denote A -- a double free where it does, with B
+    // uncovered.  Restricted to A having an own-pointer free, so a
+    // merged value merely over-approximating a site covered some other
+    // way does not trip it.
 
     /** Site nid -> SHARED-FREE totality failure text. Computed by
      *  auditSharedFrees on the pre-checkpoint CFG views (dominance
@@ -3909,9 +3773,11 @@ public final class CpaFreeInsert {
         return cfgOf((NewNode)rec.decision.site);
     }
 
-    /** Can objects of both sites be live at freeBlock? See the
-     *  audit comment above for the two shapes and why they are
-     *  stated this way. */
+    /** Can objects of both sites be live at freeBlock?  Two shapes:
+     *  one allocation dominates the free and the other may reach it,
+     *  or both allocate in one function with one dominating the other
+     *  (allocated together in a branch, or one factory returning one
+     *  of two) and both may reach the free. */
     private boolean mayCoExist(SiteRecord a, SiteRecord b, CFGNode freeBlock) {
         CFGNode ab = allocBlockOf(a), bb = allocBlockOf(b);
         if( ab==null || bb==null || freeBlock==null ) return false;
@@ -3924,6 +3790,38 @@ public final class CpaFreeInsert {
                 && reaches(ab, freeBlock) && reaches(bb, freeBlock) )
             return true;
         return false;
+    }
+
+    /** The block a free executes in, from its CTRL input -- never
+     *  cfgOf(free), whose walk follows the pointer input into
+     *  whichever branch arm defined the merged value and would make
+     *  co-existing sites look exclusive.  Chained frees at the same
+     *  point are walked through to the original control node: a
+     *  CProj/CallEnd of an earlier free is not a block in _succ, so
+     *  dominance against it would vacuously fail. */
+    private CFGNode freeBlockOf(FreeNode free) {
+        Node ctrl = free.in(0);
+        while( true ) {
+            if( ctrl instanceof CProjNode cp
+                    && cp.in(0) instanceof CallEndNode ce
+                    && ce.in(0) instanceof FreeNode f ) ctrl = f.in(0);
+            else if( ctrl instanceof CallEndNode ce
+                    && ce.in(0) instanceof FreeNode f ) ctrl = f.in(0);
+            else break;
+        }
+        if( ctrl instanceof CProjNode cp ) ctrl = cp.in(0);
+        return ctrl instanceof CFGNode c ? headOf(c) : null;
+    }
+
+    private void debugAudit(FreeNode free, List<SiteRecord> owners,
+            InsertedFree sample, CFGNode freeBlock, Set<SiteRecord> ownFreed) {
+        System.err.println("CPA_DEBUG auditSharedFrees free#"+free._nid
+            +" owners="+owners.stream().map(r -> r.decision.site._nid).toList()
+            +" ptr=#"+(sample.ptr==null ? -1 : sample.ptr._nid)
+            +" ptrPts="+(sample.ptr==null ? null
+                : _code._allocation._pointsTo.getPts(sample.ptr))
+            +" freeBlock=#"+(freeBlock==null ? -1 : freeBlock._nid)
+            +" ownFreed="+ownFreed.stream().map(r -> r.decision.site._nid).toList());
     }
 
     private void auditSharedFrees() {
@@ -3950,43 +3848,22 @@ public final class CpaFreeInsert {
                 }
             }
         }
-        for( var e : byFree.entrySet() ) {
+        // Sorted by free nid: IdentityHashMap order would make join
+        // nids (and audit witnesses) churn with unrelated changes.
+        List<FreeNode> frees = new ArrayList<>(byFree.keySet());
+        frees.sort(Comparator.comparingInt(f -> f._nid));
+        for( FreeNode freeKey : frees ) {
+            var e = Map.entry(freeKey, byFree.get(freeKey));
             FreeNode free = e.getKey();
             List<SiteRecord> owners = new ArrayList<>(e.getValue().keySet());
+            owners.sort(Comparator.comparingInt(r -> r.decision.site._nid));
             InsertedFree sample = e.getValue().values().iterator().next();
-            // The free's block from its CTRL input, never cfgOf(free):
-            // cfgOf walks every input, and the pointer input leads
-            // into whichever branch arm defined the merged value --
-            // a block the other site's allocation cannot reach, which
-            // would make co-existing sites look exclusive.
-            Node ctrl = free.in(0);
-            // Through any chain of earlier inserted frees at the
-            // same point (their ctrlOut is this free's ctrl) to the
-            // original control node: a chained free's ctrl is a
-            // CProj of a CallEnd of a FreeNode, none of which is a
-            // block in _succ, so dominance/reachability against it
-            // would vacuously fail.
-            while( true ) {
-                if( ctrl instanceof CProjNode cp
-                        && cp.in(0) instanceof CallEndNode ce
-                        && ce.in(0) instanceof FreeNode f ) ctrl = f.in(0);
-                else if( ctrl instanceof CallEndNode ce
-                        && ce.in(0) instanceof FreeNode f ) ctrl = f.in(0);
-                else break;
-            }
-            if( ctrl instanceof CProjNode cp ) ctrl = cp.in(0);
-            CFGNode freeBlock = ctrl instanceof CFGNode c ? headOf(c) : null;
+            CFGNode freeBlock = freeBlockOf(free);
             String where = "free of merged value #"
                 + (sample.ptr==null ? -1 : sample.ptr._nid)
                 + " at edge " + sample.edge;
             if( System.getenv("CPA_DEBUG")!=null )
-                System.err.println("CPA_DEBUG auditSharedFrees free#"+free._nid
-                    +" owners="+owners.stream().map(r -> r.decision.site._nid).toList()
-                    +" ptr=#"+(sample.ptr==null ? -1 : sample.ptr._nid)
-                    +" ptrPts="+(sample.ptr==null ? null
-                        : _code._allocation._pointsTo.getPts(sample.ptr))
-                    +" freeBlock=#"+(freeBlock==null ? -1 : freeBlock._nid)
-                    +" ownFreed="+ownFreed.stream().map(r -> r.decision.site._nid).toList());
+                debugAudit(free, owners, sample, freeBlock, ownFreed);
             // Rule 1: one free credited to co-existing sites.
             for( int i=0; i<owners.size(); i++ )
                 for( int j=i+1; j<owners.size(); j++ ) {
@@ -4068,29 +3945,27 @@ public final class CpaFreeInsert {
             if( "RESIDUALIZED".equals(rec.status) ) {
                 ResidualPlan plan = _residualBySite.get(nnn._nid);
                 boolean discipline = plan!=null
-                    && plan.abandonments==plan.containerStores
-                    && plan.freshIns+plan.copyIns<=plan.containerStores
-                    && plan.terminalTraversals>=1
-                    && plan.guardedFrees.size()
-                        == plan.abandonments+plan.terminalTraversals;
+                    && plan._abandonments==plan._containerStores
+                    && plan._freshIns+plan._copyIns<=plan._containerStores
+                    && plan._terminalTraversals>=1
+                    && plan._guardedFrees.size()
+                        == plan._abandonments+plan._terminalTraversals;
                 if( discipline )
                     t.pass(label, "RESIDUALIZED-TOTAL (copiesInContainer counter check: "
-                        + plan.abandonments + " abandonmentTransition(s) + "
-                        + plan.terminalTraversals + " terminal traversal(s), "
-                        + plan.guardedFrees.size() + " guarded free(s); "
+                        + plan._abandonments + " abandonmentTransition(s) + "
+                        + plan._terminalTraversals + " terminal traversal(s), "
+                        + plan._guardedFrees.size() + " guarded free(s); "
                         + "structural verification, not path coverage)");
                 else
                     t.fail(label, "RESIDUALIZED-INCOMPLETE: counter discipline "
                         + "does not cover every container transition");
                 continue;
             }
-            // Shared-free audit: the covering free this site was
-            // credited with cannot cover every object credited to
-            // it (or may re-free a co-existing site's object), so
-            // coverage by that free is not evidence of totality.
-            // Named failure, checked before the factory branch for
-            // the same reason: a factory site's shared call-result
-            // free is exactly where this accounting used to pass.
+            // Shared-free audit: the credited free cannot cover every
+            // object credited to it (or may re-free a co-existing
+            // site's object), so it is not evidence of totality.
+            // Checked before the factory branch: a factory site's
+            // shared call-result free is the same accounting.
             String sharedFree = _sharedFreeFailures.get(nnn._nid);
             if( sharedFree!=null ) {
                 t.fail(label, sharedFree);
@@ -4135,7 +4010,7 @@ public final class CpaFreeInsert {
             String leak = coverageLeak(allocBlock, freeBlocks, reclaimBlocks, rec.site, may,
                 _refs.crossFun.contains(nnn._nid));
             if( leak!=null ) {
-                if( "UNSUPPORTED".equals(rec.status) || "FREE_AT_DEL".equals(rec.status) || "SKIPPED".equals(rec.status) ) {
+                if( "UNSUPPORTED".equals(rec.status) || "SKIPPED".equals(rec.status) ) {
                     t.perSite.put(label, "LEAK ("+rec.status+"; "+leak+")");
                     t.failures.add(label+": LEAK ("+rec.status+"; "+leak+")");
                     t.ok = false;

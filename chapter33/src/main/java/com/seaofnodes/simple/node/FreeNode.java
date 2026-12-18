@@ -3,32 +3,18 @@ package com.seaofnodes.simple.node;
 import com.seaofnodes.simple.codegen.*;
 import com.seaofnodes.simple.type.*;
 
-/**
- * FreeNode: a compiler-inserted call to libc {@code free(ptr)}.
+/** A compiler-inserted call to libc {@code free(ptr)}: inputs
+ *  [ctrl, mem, ptr], outputs [ctrl, mem] via its CallEndNode, so it
+ *  threads through the control and memory chains like any other call
+ *  and lowers through the existing extern-call mechanism (the route
+ *  NewNode -> CALLOC takes).  Mode 1 of CpaFreeInsert creates one per
+ *  heap site at its frontier, the first point of non-use; mode 2
+ *  never creates one (the site is recorded as reclaimed at its
+ *  frame/region boundary instead).
  *
- * <p>Mode 1 of the CpaFreeInsert pass (heap + free insertion) creates one
- * FreeNode per heap allocation site at the CPA frontier: the first control
- * point where the object can no longer be used. The node is a CallNode to
- * the {@code free} extern, with inputs [ctrl, mem, ptr(New)] and outputs
- * [ctrl, mem] (via its CallEndNode), so it threads through the control and
- * memory chains exactly like any other call. It lowers to a direct libc
- * {@code free} call: {@code Encoding.externalAddress} resolves the symbol
- * via SENTINEL_FREE, and the native codegen emits the call through the
- * existing extern-call mechanism (the same route as NewNode -&gt; CALLOC
- * and array .del() -&gt; simple_array_delete). The extern function
- * pointer is built the same way array .del() builds its own
- * (References.java): a fresh fidx mapped to the symbol "free" and a
- * one-argument (ptr) -&gt; void TypeFunPtr.
- *
- * <p>Unlike a user call, {@code free} retains nothing: {@link #exposed}
- * returns {@link TypeMem#START}, so escape facts never treat the freed
- * pointer as escaping to the callee.
- *
- * <p>Mode 2 (stack/region refinement) never creates a FreeNode: a site the
- * free analysis already covers is instead recorded as reclaimed by its
- * frame/region exit, and the FreeNode that mode 1 would have placed is
- * simply not inserted.
- */
+ *  Unlike a user call, {@code free} retains nothing: {@link #exposed}
+ *  returns {@link TypeMem#START}, so escape facts never treat the
+ *  freed pointer as escaping to the callee. */
 public class FreeNode extends CallNode {
     /** The allocation this free reclaims. For a residualized
      *  copies-in-container free this is one of the container's
@@ -45,8 +31,7 @@ public class FreeNode extends CallNode {
      *  once per object, on the transition that destroys the last
      *  copy in the container. */
     public boolean _residualized;
-    /** Human-readable residualization note for listings/reports. */
-    public String _residualNote;
+    public String _residualNote; // for listings/reports
 
     public FreeNode(NewNode alloc, Node ctrl, Node mem, Node ptr) {
         super(null, ctrl, mem, ptr, freeFptr());
