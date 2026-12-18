@@ -6,6 +6,9 @@ Most are verbatim from Chapter33Test; `phiuse.smp` and
 `retention-native.smp`, `retention-unknown.smp` and
 `retention-static.smp` are Cliff's AllocationChoicesTest /
 AllocationSignaturesTest retention cases, verbatim.
+`personarray.smp` is Cliff's evil loop from the Dec 11 club
+(random overwrite/copy in a Person array, printed each step),
+written for the Dec 18 club: a documented known break, below.
 
 The JUnit home for these cases is
 `chapter33/src/test/java/com/seaofnodes/simple/CpaFreeTest.java`,
@@ -40,6 +43,8 @@ java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
   chapter33/cpa-programs/loopcell.smp 42
 java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
   chapter33/cpa-programs/tictactoe.smp 0 chapter33/src/main/smp
+java -cp /tmp/son-try2 com.seaofnodes.simple.codegen.CpaFreeInsert \
+  chapter33/cpa-programs/personarray.smp 42 both c
 ```
 
 Driver usage: `CpaFreeInsert <program.smp> [arg] [sysdir] [mode: 1|2|both] [nocegar] [graph] [c]`.
@@ -52,6 +57,24 @@ totality FAIL with a named RETAINED failure -- the Box escapes to a
 native/retain call or a non-entry-confined static, so freeing it at
 the visible frontier would speculate the other side does not retain
 (Cliff's RETAINED/INCOMPLETE verdicts).
+Person-array (arg=42, Eval2 7321 both modes, TypeCheck-clean,
+scheduled-order 0 violations): mode 1 inserts 1 FreeNode (the
+array, after the final print loop) and SKIPs both Person sites
+(initial-fill new#502, in-loop new#516, both FRAME_REGION) --
+totality FALSE, LEAK.  Site-level may-use stays true through
+the loop, so no overwrite store is ever a frontier edge; the
+only frontier is the final print loop's exit, where the
+available pointer (last cell load) does not dominate the exit
+and freeing it once would free one survivor and miss the rest.
+Mode 2 refines all 3 sites (0 FreeNodes, totality TRUE) by
+FRAME_REGION retention to frame exit -- sound, but a person
+stomped early is retained to return, not freed at first
+non-use.  The missing mechanism is copies-in-this-array
+multiplicity (0/1/many) updated at container mutation, freeing
+when an overwrite takes the old occupant to 0 (arg=42 wants 26
+such frees + 7 after the final print).  Full writeup in the
+`personarray.smp` header; `CpaFreeTest.testPersonArrayKnownBreak`
+asserts this current behavior, labelled as the break it is.
 
 ## Before/after graph output (`graph` flag)
 
@@ -162,7 +185,7 @@ javac -cp /tmp/son-try2:chapter33/lib/junit-4.12.jar -d /tmp/son-try2 \
   chapter33/src/test/java/com/seaofnodes/simple/CpaFreeTest.java
 java -cp /tmp/son-try2:chapter33/lib/junit-4.12.jar:chapter33/lib/hamcrest-core-1.3.jar \
   org.junit.runner.JUnitCore com.seaofnodes.simple.CpaFreeTest
-# OK (6 tests)
+# OK (7 tests)
 ```
 
 The Makefile's test groups wildcard `*Test.java`, so CpaFreeTest

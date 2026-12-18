@@ -178,6 +178,87 @@ public class CpaFreeTest {
             }
     }
 
+    @Test public void testPersonArrayKnownBreak() throws Exception {
+        // KNOWN BREAK, asserting current documented behavior -- NOT
+        // a pass.  Cliff's evil loop (2026-12-11): 8-cell Person
+        // array, 64 steps of random overwrite-with-new vs
+        // copy-from-another-cell (deterministic LCG seeded from
+        // arg; sys has no rand), printing (id sum) every step and
+        // after the loop.  arg=42: 33 persons, 26 last-copy
+        // overwrites, 7 distinct survivors; the obligation is
+        // free-on-last-instance (26 at overwrites + 7 after the
+        // final print).  The pass is per allocation SITE: site
+        // may-use stays true through the loop, so no overwrite is
+        // a frontier; both Person sites get only the final print
+        // loop's exit edge, where the available pointer (last cell
+        // load) does not dominate the exit -- SKIPPED, totality
+        // LEAK.  Mode 2 "passes" by FRAME_REGION retention to
+        // frame exit, not by the frontier.  Missing mechanism:
+        // copies-in-this-array multiplicity (0/1/many), updated at
+        // container mutation, free when an overwrite takes the
+        // old occupant to 0.  Full writeup in
+        // cpa-programs/personarray.smp header.  If this test starts
+        // failing because mode 1 frees persons, that is progress:
+        // update it to assert the new behavior.
+        String source = """
+            struct Person {
+                i64 id;
+                new Person = { i64 id -> self.id=id; };
+            };
+            val run_noInline = { i64 seedArg ->
+                val people = new Person?[8];
+                i64 !state = seedArg*2862933555777941757 + 3037000493;
+                i64 !nextId = 1;
+                i64 !sum = 0;
+                for( int i=0; i<8; i++ ) {
+                    people[i] = new Person(nextId);
+                    nextId = nextId+1;
+                }
+                for( int step=0; step<64; step++ ) {
+                    state = state*6364136223846793005 + 1442695040888963407;
+                    i64 r = state>>>33;
+                    int cell = r & 7;
+                    int src = (r>>>3) & 7;
+                    if( ((r>>>6) & 1) == 0 ) {
+                        people[cell] = new Person(nextId);
+                        nextId = nextId+1;
+                    } else {
+                        people[cell] = people[src];
+                    }
+                    for( int i=0; i<8; i++ ) {
+                        val p = people[i];
+                        if( p != null ) sum = sum + p.id;
+                    }
+                }
+                for( int i=0; i<8; i++ ) {
+                    val p = people[i];
+                    if( p != null ) sum = sum + p.id;
+                }
+                return sum;
+            };
+            return run_noInline(arg);
+            """;
+        RunResult m1 = run(source, 42, CpaFreeInsert.MODE_HEAP_FREE);
+        assertNull("Eval2 error: " + m1.evalError, m1.evalError);
+        assertEquals("7321", String.valueOf(m1.evalResult));
+        // Only the array is freed; both Person sites are skipped.
+        assertEquals(1, m1.freeCount);
+        assertEquals(2, m1.skippedSites);
+        assertEquals(0, m1.retainedSites);
+        assertFalse("mode 1 must not pass totality on the person sites",
+                    m1.totality.ok);
+        assertEquals(2, m1.totality.failures.size());
+        assertTrue(m1.totality.failures.toString(),
+                   m1.totality.failures.stream()
+                       .allMatch(f -> f.contains("LEAK")));
+        assertNotNull(m1.schedViolations);
+        assertTrue(m1.schedViolations.isEmpty());
+        // Mode 2: retention to frame exit, totality true, no frees.
+        RunResult m2 = run(source, 42, CpaFreeInsert.MODE_STACK_REGION);
+        assertClean(m2, "7321", 0);
+        assertEquals(3, m2.refinedSites);
+    }
+
     @Test public void testPhiUseOneIf() throws Exception {
         // Minimal Phi case: use iff (arg==1 AND Phi!=null). The free
         // belongs on the use edge and on both not-use edges.
