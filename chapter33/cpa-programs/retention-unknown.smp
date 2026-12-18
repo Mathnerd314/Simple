@@ -1,0 +1,11 @@
+// Cliff's AllocationSignaturesTest.testUnknownAndRecursionAreBoundaries,
+// verbatim. Cliff: recur signature incomplete, retain root present.
+// CPA pass: RETAINED, no free inserted, totality FAIL (RETAINED).
+struct Box {
+    i64 x;
+    new Box={i64 x -> self.x=x;};
+};
+val read_noInline={Box b -> b.x;};
+{Box -> i64} retain="C";
+val recur_noInline={Box b,i64 n -> n ? recur_noInline(b,n-1) : retain(b);};
+{ return recur_noInline(new Box(arg),arg); }

@@ -119,6 +119,65 @@ public class CpaFreeTest {
         assertClean(run(source, 1, CpaFreeInsert.MODE_STACK_REGION), "7", 0);
     }
 
+    @Test public void testRetentionBoundaries() throws Exception {
+        // Cliff's retention cases (AllocationChoicesTest.
+        // NativeRetentionAndUnresolvedEffects, AllocationSignaturesTest.
+        // UnknownAndRecursionAreBoundaries / StaticObjectsAreNotFreshPerCall):
+        // the Box escapes to a native/retain call or a static saved
+        // field, so freeing it at the visible frontier would speculate
+        // that the other side does not retain.  Honest exit instead:
+        // RETAINED decision, no FreeNode, totality reports a named
+        // RETAINED failure (not a pass).  Eval2 is not asserted: it is
+        // null/NPE on these programs pre-existing, untransformed.
+        String[] sources = {
+            """
+            struct Box { i64 x; new Box={i64 x -> self.x=x;}; };
+            {Box -> i64} native="C";
+            {
+                val call_noInline={i64 x -> native(new Box(x));};
+                return call_noInline(arg);
+            }
+            """,
+            """
+            struct Box {
+                i64 x;
+                new Box={i64 x -> self.x=x;};
+            };
+            val read_noInline={Box b -> b.x;};
+            {Box -> i64} retain="C";
+            val recur_noInline={Box b,i64 n -> n ? recur_noInline(b,n-1) : retain(b);};
+            { return recur_noInline(new Box(arg),arg); }
+            """,
+            """
+            struct Box {
+                i64 x;
+                new Box={i64 x -> self.x=x;};
+            };
+            val read_noInline={Box b -> b.x;};
+            Box? !saved=null;
+            val save_noInline={Box b -> saved=b; return b.x;};
+            val get_noInline={ -> saved;};
+            {
+                val b=new Box(arg); save_noInline(b);
+                val t=get_noInline(); return t ? read_noInline(t) : 0;
+            }
+            """,
+        };
+        for( String source : sources )
+            for( int mode : new int[]{CpaFreeInsert.MODE_HEAP_FREE,
+                                      CpaFreeInsert.MODE_STACK_REGION} ) {
+                RunResult r = run(source, 3, mode);
+                assertEquals(0, r.freeCount);
+                assertEquals(1, r.retainedSites);
+                assertEquals("RETAINED", r.decisions.get(0).kind);
+                assertFalse("totality must not pass on a retained site",
+                            r.totality.ok);
+                assertTrue(r.totality.failures.toString(),
+                           r.totality.failures.stream()
+                               .anyMatch(f -> f.contains("RETAINED")));
+            }
+    }
+
     @Test public void testPhiUseOneIf() throws Exception {
         // Minimal Phi case: use iff (arg==1 AND Phi!=null). The free
         // belongs on the use edge and on both not-use edges.

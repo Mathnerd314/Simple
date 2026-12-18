@@ -46,8 +46,30 @@ import java.util.*;
  *      iteration), OPEN_TIP (growing array at a stack tip),
  *      HEAP (escapes, or old objects used after the loop exit),
  *      FREE_AT_DEL (explicit user {@code .del()}),
+ *      RETAINED (escapes to a retention boundary -- an unknown/
+ *      native/summary/recursive call, a raw pointer, or a static
+ *      field not confined to the entry function -- whose future
+ *      uses no frontier in this program can see; no free is
+ *      inserted, because freeing would speculate that the other
+ *      side does not retain),
  *      UNSUPPORTED (analysis cannot prove a lifetime -- error).</li>
  *  </ul>
+ *
+ *  Retention (RETAINED) is decided before escape: an escaping site
+ *  whose only escapes are to known code (a parameter holder, a
+ *  factory return) still has a visible death frontier in its
+ *  callers, so HEAP + free is a proof, not a speculation.  A site
+ *  reachable from a retained root has no such frontier: the
+ *  retaining side may use it at times this program's CFG does not
+ *  contain.  That is Cliff Click's RETAINED/INCOMPLETE verdict in
+ *  AllocationChoicesTest.NativeRetentionAndUnresolvedEffects and
+ *  AllocationSignaturesTest.UnknownAndRecursionAreBoundaries, and
+ *  the static-saved Box in StaticObjectsAreNotFreshPerCall; this
+ *  pass consumes AllocationChoices' RETAINED reason for the call
+ *  boundary (re-deriving signature retain propagation here would
+ *  only be a second, worse copy of it) and adds its own scan for
+ *  the static boundary, which AllocationChoices merges into
+ *  INPUT_OR_STATIC with the parameter case this pass can handle.
  *
  *  Honest limits of this first version (see real-simple/README.md):
  *  field flow runs only in the main function; reads inside a callee
@@ -163,6 +185,10 @@ public final class CpaFree {
     private final Map<CFGNode,Map<FKey,FVal>> _fieldIn = new IdentityHashMap<>();
     private final Map<CFGNode,Map<FKey,FVal>> _fieldOut = new IdentityHashMap<>();
 
+    // Retention: NewNode site -> why it must not be freed (see
+    // computeRetention).  Absent means no retention boundary found.
+    private final Map<NewNode,String> _retained = new IdentityHashMap<>();
+
     // Uses: site -> CFG nodes where it may be used (after field-flow filtering)
     private final Map<PointsTo.Site,Set<CFGNode>> _uses = new IdentityHashMap<>();
     // Uses: site -> data nodes that use it (statement positions)
@@ -183,6 +209,7 @@ public final class CpaFree {
         t0 = System.currentTimeMillis();
         buildCFG();
         Stats.tBuildCFG = System.currentTimeMillis()-t0;
+        computeRetention();
         t0 = System.currentTimeMillis();
         fieldFlow();
         Stats.tFieldFlow = System.currentTimeMillis()-t0;
@@ -581,6 +608,162 @@ public final class CpaFree {
             "simple_array_delete".equals(CodeGen.CODE.externFunc(fp.fidx()));
     }
 
+    // ---------------------------------------------------------------
+    // Retention boundaries: sites that must not be freed on
+    // speculation.  Two channels, matching Cliff's semantics:
+    //
+    // (1) Call boundary.  AllocationChoices' RETAINED reason means
+    //     the site is reachable from an explicitly retained pointer
+    //     in its allocating function's signature: it was passed
+    //     (directly, or inside a holder) to an unknown / native /
+    //     summary / recursive call, or turned into a raw pointer.
+    //     The other side may keep it indefinitely, so the visible
+    //     frontier after the call proves nothing.  INCOMPLETE alone
+    //     does NOT retain: it only says the allocating function has
+    //     some unresolved boundary, and if this site is not reachable
+    //     from that boundary's retained roots, the boundary never
+    //     received it (class-init boundaries make many innocent
+    //     functions INCOMPLETE).  INPUT_OR_STATIC alone does not
+    //     retain either: a parameter holder has an owner frame whose
+    //     frontier this pass can see (the grow-buffer case), which
+    //     is exactly the HEAP + caller-frontier proof.  NO_SIGNATURE
+    //     retains, because without a signature non-retention is
+    //     unprovable and the honest exit is to say so.
+    //
+    // (2) Static boundary.  A site stored (directly, or inside a
+    //     holder) into a static field is retained UNLESS every
+    //     access to that field is confined to one entry function
+    //     (main / <clinit>, executed once).  The exception exists
+    //     because a top-level val/var in Simple IS a class static:
+    //     loopcell's head, phiuse's b and factory's first/second are
+    //     statics in name, but with all accesses in the entry
+    //     function the frontier proof covers every load, so the
+    //     static is a named local for lifetime purposes.  Once a
+    //     helper function stores or loads the field (the
+    //     StaticObjectsAreNotFreshPerCall save/get pair), the field
+    //     outlives any frame and future calls are entry points this
+    //     CFG does not contain, so no frontier can prove death.
+    private void computeRetention() {
+        // (1) Call boundary, from Cliff's choices.  Signatures are
+        // only defined at Phase.Allocation (their constructor
+        // asserts it); the driver always runs this pass there.  At
+        // any other phase the static scan below still runs, but the
+        // call boundary is unchecked -- callers must not do that.
+        if( _code._phase==CodeGen.Phase.Allocation ) {
+            for( AllocationChoices.Choice c : _code._allocation.choices()._order ) {
+                if( c._reasons.contains(AllocationChoices.Reason.RETAINED) )
+                    _retained.put(c._allocation,
+                        "reachable from an explicitly retained pointer (AllocationChoices "
+                        + c._reasons + "): passed to an unknown/native/summary/recursive call "
+                        + "(or a raw pointer) that may retain it beyond any frontier in this "
+                        + "program; no free inserted");
+                else if( c._reasons.contains(AllocationChoices.Reason.NO_SIGNATURE) )
+                    _retained.put(c._allocation,
+                        "no allocation signature for this site (AllocationChoices "
+                        + c._reasons + "); non-retention is unprovable, so no free inserted");
+            }
+        }
+        // (2) Static boundary, from a direct scan: AllocationChoices
+        // merges static with parameter roots (INPUT_OR_STATIC), and
+        // only the static half is a retention boundary here.
+        // A static access is a Store/Load whose base points to a
+        // constant (pre-allocated) site; a static store holds its
+        // value's sites plus everything reachable through their
+        // fields (a holder stored into a static retains its contents).
+        record Access(Node node, Set<PointsTo.Site> bases, String field) {}
+        List<Access> accesses = new ArrayList<>();
+        Map<PointsTo.Site,List<Access>> heldBy = new IdentityHashMap<>();
+        for( Node n : _all ) {
+            Node ptr; String field; Node val = null;
+            if( n instanceof StoreNode st ) { ptr = st.ptr(); field = st._name; val = st.val(); }
+            else if( n instanceof LoadNode ld ) { ptr = ld.ptr(); field = ld._name; }
+            else continue;
+            PointsTo.Points bases = _pts.getPts(ptr);
+            if( bases==null ) continue;
+            Set<PointsTo.Site> constBases = new HashSet<>();
+            for( PointsTo.Site b : bases._sites )
+                if( b._node instanceof ConstantNode ) constBases.add(b);
+            if( constBases.isEmpty() ) continue;
+            Access acc = new Access(n, constBases, field);
+            accesses.add(acc);
+            if( val==null ) continue;
+            PointsTo.Points vals = _pts.getPts(val);
+            if( vals==null ) continue;
+            Set<PointsTo.Site> held = new HashSet<>();
+            Deque<PointsTo.Site> work = new ArrayDeque<>(vals._sites);
+            while( !work.isEmpty() ) {
+                PointsTo.Site s = work.pop();
+                if( !held.add(s) || s._byFld==null ) continue;
+                for( PointsTo.Points p : s._byFld )
+                    if( p!=null ) work.addAll(p._sites);
+            }
+            for( PointsTo.Site s : held )
+                if( s._node instanceof NewNode )
+                    heldBy.computeIfAbsent(s, k -> new ArrayList<>()).add(acc);
+        }
+        for( var e : heldBy.entrySet() ) {
+            if( !(e.getKey()._node instanceof NewNode nnn) || _retained.containsKey(nnn) ) continue;
+            // Every access to every static field that may hold this
+            // site, in one entry function?  Then the frontier proof
+            // covers all loads and the static is entry-confined.
+            Set<FunNode> accessFuns = new HashSet<>();
+            Set<String> fields = new TreeSet<>();
+            for( Access store : e.getValue() ) {
+                fields.add(store.field());
+                for( Access acc : accesses )
+                    if( acc.field().equals(store.field())
+                        && !Collections.disjoint(acc.bases(), store.bases()) )
+                        // accessFun only for accesses to a field that
+                        // may hold a site: on TicTacToe/sys no static
+                        // store holds a site, so the forward walk in
+                        // accessFun never runs there at all.
+                        accessFuns.add(accessFun(acc.node()));
+            }
+            boolean confined = accessFuns.size()==1
+                && accessFuns.iterator().next()!=null
+                && accessFuns.iterator().next().in(1) instanceof StartNode;
+            if( !confined ) {
+                Set<String> funNames = new TreeSet<>();
+                for( FunNode f : accessFuns ) funNames.add(f==null ? "?" : f._name);
+                _retained.put(nnn,
+                    "stored into static field(s) " + fields + " accessed from " + funNames
+                    + ", not confined to the entry function; static retention outlives any "
+                    + "frame frontier, so no free inserted");
+            }
+        }
+    }
+
+    // Function a static access executes in.  Stores carry control;
+    // loads float (ctrl dropped), so cfgOf walks their ptr/mem inputs
+    // to Start and finds no function.  For a floating load the uses
+    // are the evidence: follow outputs forward to the first
+    // controlled node on each path (a Call/Return/Store/Phi join in
+    // the loading function) and take the function iff they all agree.
+    // Disagreement or no controlled use means unknown, which the
+    // confinement check treats as not confined -- conservative,
+    // because a load we cannot place might be in a helper.
+    private FunNode accessFun(Node n) {
+        CFGNode at = cfgOf(n);
+        if( at!=null && at.fun()!=null ) return at.fun();
+        Set<FunNode> funs = new HashSet<>();
+        Set<Node> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        Deque<Node> work = new ArrayDeque<>(n._outputs);
+        int budget = 10000;
+        while( !work.isEmpty() && budget-- > 0 ) {
+            Node x = work.pop();
+            if( x==null || !seen.add(x) ) continue;
+            // A Parm output is the callee side of a call argument:
+            // the load executed in the caller, so the Parm's function
+            // is not evidence about where the load ran.
+            if( x instanceof ParmNode ) continue;
+            CFGNode c = x instanceof CFGNode cfg ? cfg
+                : x.nIns()>0 && x.in(0) instanceof CFGNode cfg0 ? cfg0 : null;
+            if( c!=null && c.fun()!=null ) { funs.add(c.fun()); continue; }
+            work.addAll(x._outputs);
+        }
+        return funs.size()==1 ? funs.iterator().next() : null;
+    }
+
     private Decision decideOne(PointsTo.Site site, NewNode nnn, String type,
                                List<String> frontier, int uses,
                                Map<CFGNode,Set<PointsTo.Site>> may) {
@@ -596,13 +779,19 @@ public final class CpaFree {
                         frontier, uses);
             }
         }
-        // 2. Escape?
+        // 2. Retention boundary?  Before escape: a retained site also
+        // escapes, but HEAP + free at the frontier is exactly the
+        // unsound speculation retention forbids.
+        String retained = _retained.get(nnn);
+        if( retained!=null )
+            return new Decision(nnn, type, "RETAINED", null, retained, frontier, uses);
+        // 3. Escape?
         String esc = escapeReason(site);
         if( esc!=null )
             return new Decision(nnn, type, "HEAP", null,
                 "escapes (" + esc + "); lifetime outlives the frame, keep heap + free at frontier",
                 frontier, uses);
-        // 3. Returned from a factory function?
+        // 4. Returned from a factory function?
         Stats.decideScans++;
         for( Node n : _all ) {
             if( !(n instanceof ReturnNode ret) ) continue;
@@ -617,7 +806,7 @@ public final class CpaFree {
         CFGNode allocCfg = cfgOf(nnn);
         boolean loop = allocCfg!=null && inLoop(allocCfg);
         boolean ary = nnn._ts.isAry();
-        // 4/5. Loop sites: growing array -> open tip; per-iteration death
+        // 5/6. Loop sites: growing array -> open tip; per-iteration death
         // -> iteration region; accumulation with uses after the loop ->
         // frame region (all objects share it, reclaimed after last use).
         if( loop ) {
@@ -636,12 +825,12 @@ public final class CpaFree {
                 "loop site accumulating objects (e.g. a list) used after the loop; one frame region, reclaimed after the last use",
                 frontier, uses);
         }
-        // 6. Fixed size -> frame slot.
+        // 7. Fixed size -> frame slot.
         if( nnn.size() instanceof ConstantNode )
             return new Decision(nnn, type, "FIXED_SLOT", "frame",
                 "known size, single object, dies in its frame; stack slot, no malloc/free",
                 frontier, uses);
-        // 7. Cannot prove.
+        // 8. Cannot prove.
         return new Decision(nnn, type, "UNSUPPORTED", null,
             "cannot prove a lifetime (dynamic size, no loop, no factory return); error if too complex",
             frontier, uses);

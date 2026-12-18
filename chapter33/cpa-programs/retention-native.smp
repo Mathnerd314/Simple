@@ -1,0 +1,10 @@
+// Cliff's AllocationChoicesTest.testNativeRetentionAndUnresolvedEffects,
+// verbatim. Cliff: RETAINED + INCOMPLETE, not fixedStack. CPA pass:
+// RETAINED, no free inserted, totality FAIL (RETAINED) -- freeing after
+// the native call would speculate the native side does not retain.
+struct Box { i64 x; new Box={i64 x -> self.x=x;}; };
+{Box -> i64} native="C";
+{
+    val call_noInline={i64 x -> native(new Box(x));};
+    return call_noInline(arg);
+}

@@ -2,7 +2,10 @@
 
 Programs for the CPA free-insertion pass (`CpaFree` / `CpaFreeInsert`).
 Most are verbatim from Chapter33Test; `phiuse.smp` and
-`phiuse-oneif.smp` are the crafted Phi-predicate cases.
+`phiuse-oneif.smp` are the crafted Phi-predicate cases;
+`retention-native.smp`, `retention-unknown.smp` and
+`retention-static.smp` are Cliff's AllocationChoicesTest /
+AllocationSignaturesTest retention cases, verbatim.
 
 The JUnit home for these cases is
 `chapter33/src/test/java/com/seaofnodes/simple/CpaFreeTest.java`,
@@ -44,6 +47,11 @@ Mode 1 is heap + inserted free; mode 2 is the stack/region refinement.
 Expected: box Eval2 42, factory 85, loopcell 41 (mode-1 totality
 passes), phiuse-oneif prints the discovered predicate
 `use iff (arg==1 AND Phi#183!=null)`, TicTacToe Eval2 1 (~13 s).
+The retention programs decide RETAINED in both modes: no FreeNode,
+totality FAIL with a named RETAINED failure -- the Box escapes to a
+native/retain call or a non-entry-confined static, so freeing it at
+the visible frontier would speculate the other side does not retain
+(Cliff's RETAINED/INCOMPLETE verdicts).
 
 ## Before/after graph output (`graph` flag)
 
@@ -154,7 +162,7 @@ javac -cp /tmp/son-try2:chapter33/lib/junit-4.12.jar -d /tmp/son-try2 \
   chapter33/src/test/java/com/seaofnodes/simple/CpaFreeTest.java
 java -cp /tmp/son-try2:chapter33/lib/junit-4.12.jar:chapter33/lib/hamcrest-core-1.3.jar \
   org.junit.runner.JUnitCore com.seaofnodes.simple.CpaFreeTest
-# OK (5 tests)
+# OK (6 tests)
 ```
 
 The Makefile's test groups wildcard `*Test.java`, so CpaFreeTest

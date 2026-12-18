@@ -1,0 +1,16 @@
+// Cliff's AllocationSignaturesTest.testStaticObjectsAreNotFreshPerCall,
+// verbatim. Cliff: Box retained in the static saved field. CPA pass:
+// RETAINED, no free inserted, totality FAIL (RETAINED) -- the static is
+// accessed from save/get helpers, not confined to the entry function.
+struct Box {
+    i64 x;
+    new Box={i64 x -> self.x=x;};
+};
+val read_noInline={Box b -> b.x;};
+Box? !saved=null;
+val save_noInline={Box b -> saved=b; return b.x;};
+val get_noInline={ -> saved;};
+{
+    val b=new Box(arg); save_noInline(b);
+    val t=get_noInline(); return t ? read_noInline(t) : 0;
+}

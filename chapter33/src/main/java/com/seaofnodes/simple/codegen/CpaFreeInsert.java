@@ -42,7 +42,10 @@ import java.util.*;
  *  recorded frame/region reclamation covering it occurs, or (c) the site
  *  was decided UNSUPPORTED and the compiler errored (no program emitted
  *  -- reported as a LEAK verdict here, since this driver does not abort
- *  the whole program for one site). No path may reach Stop/Return with a
+ *  the whole program for one site), or (d) the site was decided RETAINED
+ *  -- it escapes to an unknown/native/static retention boundary, so no
+ *  free is inserted and totality reports a named RETAINED failure rather
+ *  than passing on a speculative free. No path may reach Stop/Return with a
  *  heap object still live and unfreed. The checker also verifies no
  *  FreeNode occurs before the last may-use (the frontier property, read
  *  back off CpaFree's may-use map) and no object is freed twice on any
@@ -102,7 +105,7 @@ public final class CpaFreeInsert {
         public final CpaFree.Decision decision;
         public final PointsTo.Site site;
         public final List<InsertedFree> frees = new ArrayList<>();
-        public String status;             // INSERTED | REFINED | UNSUPPORTED | FREE_AT_DEL | SKIPPED | LEAK
+        public String status;             // INSERTED | REFINED | UNSUPPORTED | RETAINED | FREE_AT_DEL | SKIPPED | LEAK
         public List<CFGNode> reclamation; // mode-2 boundary blocks (null unless REFINED)
         public String reclamationNote;
         public boolean factoryReturned;   // site is returned from a non-main function
@@ -130,7 +133,7 @@ public final class CpaFreeInsert {
         public final TotalityResult totality;
         public Object evalResult;
         public String evalError;
-        public int freeCount, heapSites, refinedSites, unsupportedSites, skippedSites, transferredSites;
+        public int freeCount, heapSites, refinedSites, unsupportedSites, skippedSites, transferredSites, retainedSites;
         /** CEGAR: counterexamples this run produced (see Counterexample),
          *  and which loop iteration produced this result (0 = baseline). */
         public List<Counterexample> counterexamples = List.of();
@@ -455,6 +458,7 @@ public final class CpaFreeInsert {
             case "INSERTED" -> r.heapSites++;
             case "REFINED" -> r.refinedSites++;
             case "UNSUPPORTED" -> r.unsupportedSites++;
+            case "RETAINED" -> r.retainedSites++;
             case "TRANSFERRED" -> r.transferredSites++;
             default -> r.skippedSites++;
             }
@@ -1417,6 +1421,16 @@ public final class CpaFreeInsert {
         case "UNSUPPORTED" -> {
             rec.status = "UNSUPPORTED";
             rec.reclamationNote = "no lifetime proof; compiler must error, no program emitted for this site";
+            return;
+        }
+        case "RETAINED" -> {
+            // Retained-no-free: the honest exit for a retention
+            // boundary.  Inserting the frontier free would speculate
+            // that the retaining side is done with the object, which
+            // is the unsoundness Cliff's RETAINED verdict names;
+            // totality reports this as a named RETAINED failure.
+            rec.status = "RETAINED";
+            rec.reclamationNote = "retained-no-free: " + d.reason;
             return;
         }
         case "FREE_AT_DEL" -> {
@@ -3210,6 +3224,16 @@ public final class CpaFreeInsert {
             NewNode nnn = (NewNode)rec.decision.site;
             CFGNode allocBlock = cfgOf(nnn);
             if( allocBlock==null ) { t.fail(label, "LEAK: no block for allocation"); continue; }
+            // Retained site: no free was inserted, by design -- the
+            // object may be used by the retaining side at times this
+            // CFG does not contain, so totality cannot pass.  Named
+            // failure, not a LEAK: nothing was skipped by accident,
+            // and no CEGAR refinement can refine a retention boundary
+            // away (only a non-retention proof for the boundary could).
+            if( "RETAINED".equals(rec.status) ) {
+                t.fail(label, "RETAINED: no free inserted; " + rec.decision.reason);
+                continue;
+            }
             // Factory-returned site: checked per call-result value, not
             // from the allocation (the factory Return is a transfer).
             if( rec.factoryReturned ) { checkFactorySite(rec, t, label); continue; }
@@ -3543,7 +3567,8 @@ public final class CpaFreeInsert {
             if( verdict==null || verdict.startsWith("TOTAL") || verdict.startsWith("UNCHECKED") ) continue;
             String kind;
             String detail = verdict;
-            if( verdict.contains("LOOP-INSTANCE") ) kind = "LOOP_INSTANCE";
+            if( verdict.startsWith("RETAINED") ) kind = "RETAINED";
+            else if( verdict.contains("LOOP-INSTANCE") ) kind = "LOOP_INSTANCE";
             else if( verdict.contains("FREE-BEFORE-USE") ) kind = "FREE_BEFORE_USE";
             else if( verdict.contains("DOUBLE-FREE") ) kind = "DOUBLE_FREE";
             else if( verdict.contains("LEAK") ) {
@@ -3613,7 +3638,9 @@ public final class CpaFreeInsert {
                 // it where the value actually dies.
                 refs.crossFun.add(c.siteNid());
             }
-            default -> { /* DOUBLE_FREE, OTHER: no targeted refinement */ }
+            default -> { /* DOUBLE_FREE, RETAINED, OTHER: no targeted refinement.
+                            RETAINED in particular must never be refined into a
+                            free -- only a non-retention proof could do that. */ }
             }
         }
         return refs;
@@ -3899,7 +3926,7 @@ public final class CpaFreeInsert {
         System.out.println("FreeNodes in graph: " + r.freeCount
             + " | heap+free sites: " + r.heapSites + " | refined: " + r.refinedSites
             + " | unsupported: " + r.unsupportedSites + " | skipped: " + r.skippedSites
-            + " | transferred: " + r.transferredSites
+            + " | transferred: " + r.transferredSites + " | retained: " + r.retainedSites
             + " | If-mem walk unblocked: " + r.memWalkUnblocked + " edge mem(s)");
         if( r.ambiguity!=null ) {
             System.out.println(r.ambiguity.summary());
