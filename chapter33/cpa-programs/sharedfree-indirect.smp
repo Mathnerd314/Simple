@@ -1,0 +1,18 @@
+// Cliff's AllocationSignaturesTest.testIndirectTargetsCompose,
+// verbatim (with its BOX fixture). Shared-free accounting case:
+// both Boxes are allocated, target returns one of them, and the
+// merged call-result value denotes only the winner -- freeing it
+// once leaks the loser. The pass must free each site's own
+// pointer after the read. Expected (arg=3): 2 FreeNodes,
+// totality PASS, Eval2 3, both modes.
+struct Box {
+    i64 x;
+    new Box={i64 x -> self.x=x;};
+};
+val read_noInline={Box b -> b.x;};
+val first_noInline={Box a,Box b -> a;};
+val second_noInline={Box a,Box b -> b;};
+{
+    val target=arg ? first_noInline : second_noInline;
+    return read_noInline(target(new Box(arg),new Box(arg+1)));
+}

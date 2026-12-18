@@ -259,6 +259,84 @@ public class CpaFreeTest {
         assertEquals(3, m2.refinedSites);
     }
 
+    @Test public void testSharedFreePerObject() throws Exception {
+        // Shared-free accounting (Cliff's AllocationSignaturesTest
+        // FreshArgumentsAndReturn / IndirectTargetsCompose, Dec 11
+        // club): both Boxes are allocated and co-exist, but
+        // context-insensitive points-to merges both sites into the
+        // frontier pointer value, and the pass used to dedupe on
+        // (value, edge) -- 2 sites INSERTED, 1 FreeNode, the other
+        // object leaked at runtime, totality PASS.  Per-object
+        // accounting: each site frees its own allocation pointer
+        // when it dominates the frontier.  Adapted
+        // RecursiveFieldsAndPhi (int -> i64 so it TypeChecks) had
+        // the same shape in mode 1; mode 2 refined both Links.
+        String box = """
+            struct Box {
+                i64 x;
+                new Box={i64 x -> self.x=x;};
+            };
+            val read_noInline={Box b -> b.x;};
+            """;
+        String fresh = box + """
+            val pass_noInline={Box b -> b;};
+            {
+                val a=new Box(arg); val b=new Box(arg+1);
+                return read_noInline(pass_noInline(a))+read_noInline(pass_noInline(b));
+            }
+            """;
+        String indirect = box + """
+            val first_noInline={Box a,Box b -> a;};
+            val second_noInline={Box a,Box b -> b;};
+            {
+                val target=arg ? first_noInline : second_noInline;
+                return read_noInline(target(new Box(arg),new Box(arg+1)));
+            }
+            """;
+        for( int mode : new int[]{CpaFreeInsert.MODE_HEAP_FREE,
+                                  CpaFreeInsert.MODE_STACK_REGION} ) {
+            assertClean(run(fresh, 3, mode), "7", 2);
+            assertClean(run(indirect, 3, mode), "3", 2);
+        }
+        String recursive = """
+            struct Link { Link? !next=null; i64 x; new Link={i64 x -> self.x=x;}; };
+            val read_noInline={Link p -> p.next ? p.next.x : p.x;};
+            {
+                val a=new Link(arg); val b=new Link(arg+1);
+                a.next=b; b.next=a;
+                Link p=arg ? a : b;
+                return read_noInline(p);
+            }
+            """;
+        assertClean(run(recursive, 3, CpaFreeInsert.MODE_HEAP_FREE), "4", 2);
+        RunResult rec2 = run(recursive, 3, CpaFreeInsert.MODE_STACK_REGION);
+        assertClean(rec2, "4", 0);
+        assertEquals(2, rec2.refinedSites);
+        // Where per-object freeing is not placeable -- one Box
+        // unconditional, the other branch-only, p naming either --
+        // the branch Box's merged free may denote the first Box
+        // (already own-freed): totality must fail by name
+        // (SHARED-FREE), not pass on the shared credit.
+        String partial = box + """
+            {
+                val a=new Box(arg);
+                Box? !p=a;
+                if(arg>10){ val b=new Box(arg+1); p=b; }
+                return read_noInline(p);
+            }
+            """;
+        RunResult p1 = run(partial, 3, CpaFreeInsert.MODE_HEAP_FREE);
+        assertNull("Eval2 error: " + p1.evalError, p1.evalError);
+        assertEquals("3", String.valueOf(p1.evalResult));
+        assertEquals(2, p1.freeCount);
+        assertFalse("mode 1 must not pass totality on the merged free",
+                    p1.totality.ok);
+        assertTrue(p1.totality.failures.toString(),
+                   p1.totality.failures.stream()
+                       .anyMatch(f -> f.contains("SHARED-FREE")));
+        assertClean(run(partial, 3, CpaFreeInsert.MODE_STACK_REGION), "3", 0);
+    }
+
     @Test public void testPhiUseOneIf() throws Exception {
         // Minimal Phi case: use iff (arg==1 AND Phi!=null). The free
         // belongs on the use edge and on both not-use edges.

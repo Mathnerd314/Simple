@@ -5,7 +5,11 @@ Most are verbatim from Chapter33Test; `phiuse.smp` and
 `phiuse-oneif.smp` are the crafted Phi-predicate cases;
 `retention-native.smp`, `retention-unknown.smp` and
 `retention-static.smp` are Cliff's AllocationChoicesTest /
-AllocationSignaturesTest retention cases, verbatim.
+AllocationSignaturesTest retention cases, verbatim;
+`sharedfree-fresh.smp` and `sharedfree-indirect.smp` are Cliff's
+AllocationSignaturesTest shared-free cases, verbatim, and
+`sharedfree-partial.smp` is the audit case where per-object
+freeing is not placeable (below).
 `personarray.smp` is Cliff's evil loop from the Dec 11 club
 (random overwrite/copy in a Person array, printed each step),
 written for the Dec 18 club: a documented known break, below.
@@ -57,6 +61,20 @@ totality FAIL with a named RETAINED failure -- the Box escapes to a
 native/retain call or a non-entry-confined static, so freeing it at
 the visible frontier would speculate the other side does not retain
 (Cliff's RETAINED/INCOMPLETE verdicts).
+The sharedfree programs are the per-object accounting cases:
+both Boxes are allocated and co-exist, but context-insensitive
+points-to merges both sites into the frontier pointer value, so
+one shared free of that merged value reclaims one object and
+leaks the other (the pass used to report 2 sites INSERTED with
+1 FreeNode and totality PASS).  Insertion now prefers each
+site's own allocation pointer when it dominates the frontier:
+sharedfree-fresh (arg=3, Eval2 7) and sharedfree-indirect
+(arg=3, Eval2 3) insert 2 FreeNodes, totality PASS, both modes.
+Where a per-object free is not placeable (sharedfree-partial:
+one Box unconditional, the other branch-only, `p` naming
+either), the remaining merged free may denote the already-freed
+Box, so totality FAILs by name -- SHARED-FREE, mode 1; mode 2
+refines both to fixed slots and passes.
 Person-array (arg=42, Eval2 7321 both modes, TypeCheck-clean,
 scheduled-order 0 violations): mode 1 inserts 1 FreeNode (the
 array, after the final print loop) and SKIPs both Person sites
@@ -185,7 +203,7 @@ javac -cp /tmp/son-try2:chapter33/lib/junit-4.12.jar -d /tmp/son-try2 \
   chapter33/src/test/java/com/seaofnodes/simple/CpaFreeTest.java
 java -cp /tmp/son-try2:chapter33/lib/junit-4.12.jar:chapter33/lib/hamcrest-core-1.3.jar \
   org.junit.runner.JUnitCore com.seaofnodes.simple.CpaFreeTest
-# OK (7 tests)
+# OK (8 tests)
 ```
 
 The Makefile's test groups wildcard `*Test.java`, so CpaFreeTest

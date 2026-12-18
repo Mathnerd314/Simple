@@ -1,0 +1,22 @@
+// Shared-free audit case (not Cliff's): one Box allocated
+// unconditionally, a second only inside the branch, p naming
+// either. The unconditional Box gets an own-pointer free; the
+// branch Box's own pointer does not dominate the frontier, so
+// its free still frees the merged p, which may denote the first
+// Box -- a double free on the not-taken path. No per-object
+// placement is known, so totality must FAIL by name
+// (SHARED-FREE, mode 1) instead of passing. Mode 2 refines both
+// to fixed slots and passes. Expected (arg=3): mode 1 2
+// FreeNodes / totality FALSE (SHARED-FREE), mode 2 0 / PASS,
+// Eval2 3.
+struct Box {
+    i64 x;
+    new Box={i64 x -> self.x=x;};
+};
+val read_noInline={Box b -> b.x;};
+{
+    val a=new Box(arg);
+    Box? !p=a;
+    if(arg>10){ val b=new Box(arg+1); p=b; }
+    return read_noInline(p);
+}

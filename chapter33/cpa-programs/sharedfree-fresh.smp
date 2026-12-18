@@ -1,0 +1,17 @@
+// Cliff's AllocationSignaturesTest.testFreshArgumentsAndReturn,
+// verbatim (with its BOX fixture). Shared-free accounting case:
+// both Boxes flow through pass/read, so context-insensitive
+// points-to merges both sites into each frontier pointer. One
+// shared free of that merged value reclaims one Box and leaks
+// the other; the pass must free each site's own pointer.
+// Expected (arg=3): 2 FreeNodes, totality PASS, Eval2 7, both modes.
+struct Box {
+    i64 x;
+    new Box={i64 x -> self.x=x;};
+};
+val read_noInline={Box b -> b.x;};
+val pass_noInline={Box b -> b;};
+{
+    val a=new Box(arg); val b=new Box(arg+1);
+    return read_noInline(pass_noInline(a))+read_noInline(pass_noInline(b));
+}

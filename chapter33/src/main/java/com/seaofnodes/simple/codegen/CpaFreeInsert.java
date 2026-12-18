@@ -45,8 +45,12 @@ import java.util.*;
  *  the whole program for one site), or (d) the site was decided RETAINED
  *  -- it escapes to an unknown/native/static retention boundary, so no
  *  free is inserted and totality reports a named RETAINED failure rather
- *  than passing on a speculative free. No path may reach Stop/Return with a
- *  heap object still live and unfreed. The checker also verifies no
+ *  than passing on a speculative free, or (e) the site's only covering
+ *  free is a shared free of a merged value credited to sites that can
+ *  co-exist -- one runtime free cannot cover two objects, so totality
+ *  reports a named SHARED-FREE failure (see auditSharedFrees). No path
+ *  may reach Stop/Return with a heap object still live and unfreed.
+ *  The checker also verifies no
  *  FreeNode occurs before the last may-use (the frontier property, read
  *  back off CpaFree's may-use map) and no object is freed twice on any
  *  path (per-instance: a second free is only legal after a fresh
@@ -424,6 +428,9 @@ public final class CpaFreeInsert {
         t0 = System.currentTimeMillis();
         e.insertAll();
         e.threadFreeMem();
+        // Shared-free audit on the insertion-time CFG views, before
+        // checkTotality rebuilds them over the transformed graph.
+        e.auditSharedFrees();
         CpaGraphDot.Capture graphAfter = graph
             ? CpaGraphDot.capture(code, "after free insertion (mode " + mode + ")") : null;
         long tInsert = System.currentTimeMillis()-t0;
@@ -716,15 +723,78 @@ public final class CpaFreeInsert {
         return f!=null && f.in(1)==_code._start;
     }
 
-    // One FreeNode per (pointer value, edge): a call-result value's
-    // points-to set can contain many sites, and every site sharing the
-    // value denotes the same runtime object -- freeing it once per site
-    // is a multi-free of the same object. The first site to insert at
-    // an edge owns the FreeNode; later sites reference it in their own
-    // record (status INSERTED, same free/ptr/afterBlock) so per-site
-    // coverage still sees it. Keyed by pointer value, then edge text
-    // ("from->to", or "fallback@<block>" for the end-of-block fallback).
+    // Shared-free accounting, per OBJECT not per site. The pointer
+    // ptrForEdge hands insertion is the nearest use operand, and
+    // context-insensitive points-to merges sites into it: in Cliff's
+    // FreshArgumentsAndReturn both Boxes flow through pass/read, so
+    // both sites' frontier pointer is the second read's argument,
+    // whose points-to is {Box1, Box2} but which denotes Box2 alone at
+    // runtime. Deduping on (value, edge) and crediting that one
+    // FreeNode to both sites therefore leaked Box1 while totality
+    // passed -- the old comment here claimed sharing sites denote
+    // the same runtime object, which is exactly backwards when the
+    // sites co-exist: distinct NewNodes that both executed are
+    // distinct objects, and one free covers one of them.
+    //
+    // The dedup is still right when the sharing sites cannot
+    // co-exist -- exclusive-branch Phi arms, or factory sites whose
+    // one returned object is the call-result value -- because then
+    // the merged value denotes the only object there is, and freeing
+    // it once per site would be a multi-free. So insertion prefers
+    // the site's OWN pointer (ownPtrIfMerged) whenever the merged
+    // value is not needed to name the object, and auditSharedFrees
+    // makes totality fail by name for the sharing that remains
+    // unsound. Keyed by pointer value, then edge text ("from->to",
+    // or "fallback@<block>" for the end-of-block fallback).
     private final Map<Node,Map<String,InsertedFree>> _sharedFrees = new IdentityHashMap<>();
+
+    /** The site's own allocation pointer, when freeing the merged
+     *  frontier value {@code ptr} would under-cover: ptr's points-to
+     *  contains this site AND others (so at runtime ptr denotes at
+     *  most one of those objects, not necessarily this site's), while
+     *  the site's own Proj0 names this site's object exactly and
+     *  dominates every candidate free block (so the object was
+     *  definitely allocated on every path to the free, in the free's
+     *  own function -- a factory site's Proj0 never dominates a
+     *  caller free, and a branch allocation's Proj0 never dominates
+     *  the join, which is what keeps the sound sharing cases shared).
+     *  Timing needs no extra proof: the free point is this site's
+     *  frontier, chosen because may-use of the site is false after
+     *  it, whichever pointer names the object. Null when the merged
+     *  value must be freed as-is. */
+    private Node ownPtrIfMerged(PointsTo.Site site, NewNode nnn, Node ptr,
+                                CFGNode... freeBlocks) {
+        if( ptr==null ) return null;
+        PointsTo.Points pts = _code._allocation._pointsTo.getPts(ptr);
+        if( pts==null || !pts._sites.contains(site) || pts._sites.size()<2 )
+            return null;
+        Node own = ptrFor(nnn);
+        if( own==ptr ) return null;
+        PointsTo.Points ownPts = _code._allocation._pointsTo.getPts(own);
+        if( ownPts==null || ownPts._sites.size()!=1
+                || !ownPts._sites.contains(site) ) return null;
+        CFGNode defOwn = defBlock(own);
+        if( defOwn==null ) return null;
+        for( CFGNode fb : freeBlocks ) {
+            if( fb==null ) continue;
+            if( funOf(defOwn)==null || funOf(defOwn)!=funOf(fb) ) return null;
+            if( !dominates(defOwn, fb) ) return null;
+        }
+        return own;
+    }
+
+    /** Annotate records an own-pointer insertion just added, so the
+     *  driver output shows why this site did not share the merged
+     *  value's free. */
+    private void noteOwnPtr(SiteRecord rec, int before, Node merged, Node own) {
+        for( int i=before; i<rec.frees.size(); i++ ) {
+            InsertedFree f = rec.frees.get(i);
+            if( f.status.equals("INSERTED") && f.ptr==own )
+                f.detail += " own-pointer free (merged value #"+merged._nid
+                    + " points to several sites; one shared free of it"
+                    + " would cover only one object)";
+        }
+    }
 
     // Statement-fallback gate tallies per site nid, recorded by
     // insertAfterLastUse: {in-function use blocks, gate-blocked,
@@ -740,6 +810,11 @@ public final class CpaFreeInsert {
 
     private void insertSharedOnEdge(SiteRecord rec, PointsTo.Site site, NewNode nnn,
                                     CpaFree.Decision d, Edge e, Node ptr, int advBudget) {
+        Node own = ownPtrIfMerged(site, nnn, ptr,
+            e.from()==null ? null : headOf(e.from()),
+            e.to()==null ? null : headOf(e.to()));
+        Node merged = ptr;
+        if( own!=null ) ptr = own;
         Map<String,InsertedFree> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
         InsertedFree shared = byEdge.get(e.text());
         if( shared!=null ) {
@@ -749,6 +824,7 @@ public final class CpaFreeInsert {
         }
         int before = rec.frees.size();
         insertOnEdge(rec, site, nnn, d, e.from(), e.to(), e.text(), ptr, advBudget);
+        if( own!=null ) noteOwnPtr(rec, before, merged, own);
         if( rec.frees.size()>before ) {
             InsertedFree added = rec.frees.get(rec.frees.size()-1);
             if( added.status.equals("INSERTED") ) byEdge.put(e.text(), added);
@@ -757,6 +833,9 @@ public final class CpaFreeInsert {
 
     private void insertSharedAtBlockEnd(SiteRecord rec, PointsTo.Site site, NewNode nnn,
                                         CpaFree.Decision d, CFGNode B, Node M, Node ptr, String label) {
+        Node own = ownPtrIfMerged(site, nnn, ptr, B==null ? null : headOf(B));
+        Node merged = ptr;
+        if( own!=null ) ptr = own;
         String key = "fallback@" + (B==null ? -1 : B._nid);
         Map<String,InsertedFree> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
         InsertedFree shared = byEdge.get(key);
@@ -767,6 +846,7 @@ public final class CpaFreeInsert {
         }
         int before = rec.frees.size();
         insertAtBlockEnd(rec, site, nnn, d, B, M, ptr, label);
+        if( own!=null ) noteOwnPtr(rec, before, merged, own);
         if( rec.frees.size()>before ) {
             InsertedFree added = rec.frees.get(rec.frees.size()-1);
             if( added.status.equals("INSERTED") ) byEdge.put(key, added);
@@ -1969,11 +2049,13 @@ public final class CpaFreeInsert {
      *  of value v is reachable. UNION semantics: a use counts if ANY
      *  pointer input of the use node has v flowing into it, regardless
      *  of which site the use is attributed to. A call-result value's
-     *  points-to set can contain many sites, and every site sharing
-     *  the value denotes the SAME runtime object; the value's lifetime
-     *  ends at its last use over all of them, and one free covers all
-     *  sharing sites. (The per-site filter previously used here made
-     *  each site free the same value independently -- a multi-free.)
+     *  points-to set can contain many sites; the value denotes ONE
+     *  of those objects at runtime, so its lifetime ends at its last
+     *  use over all of them -- union semantics is the right frontier
+     *  for the value. It does NOT follow that one free of the value
+     *  covers every sharing site: co-existing sites are distinct
+     *  objects and only the denoted one is reclaimed (the shared-
+     *  free accounting at _sharedFrees / auditSharedFrees).
      *  A FreeNode is a kill, not a read: it is not counted as a use,
      *  or a second free downstream would look like a use-after-free
      *  and the frontier would be pushed past an earlier free. A Call
@@ -3110,12 +3192,19 @@ public final class CpaFreeInsert {
 
     /** Shared-free dedup for statement frees, mirroring
      *  insertSharedAtBlockEnd: one FreeNode per (pointer value,
-     *  block). Sharing is safe when the gate passed for this site:
-     *  the free sits at the block's end, after every in-block
-     *  statement (including this site's last use, whenever it is),
-     *  and no use of this site is reachable after the block. */
+     *  block). The gate passing for this site makes the TIMING safe
+     *  (the free sits at the block's end, after every in-block
+     *  statement including this site's last use, and no use of this
+     *  site is reachable after the block) -- but timing was never
+     *  the whole question: if the pointer is a merged value and a
+     *  co-existing site shares the free, one object still goes
+     *  uncovered. Hence the same own-pointer preference, and the
+     *  same audit for what remains shared. */
     private void insertSharedAfterStmt(SiteRecord rec, PointsTo.Site site, NewNode nnn,
                                        CpaFree.Decision d, CFGNode head, Node u, Node ptr, Node mem) {
+        Node own = ownPtrIfMerged(site, nnn, ptr, headOf(head));
+        Node merged = ptr;
+        if( own!=null ) ptr = own;
         String key = "stmt@" + head._nid;
         Map<String,InsertedFree> byEdge = _sharedFrees.computeIfAbsent(ptr, k -> new HashMap<>());
         InsertedFree shared = byEdge.get(key);
@@ -3128,6 +3217,7 @@ public final class CpaFreeInsert {
         }
         int before = rec.frees.size();
         insertAfterStmt(rec, site, nnn, d, head, u, ptr, mem);
+        if( own!=null ) noteOwnPtr(rec, before, merged, own);
         if( rec.frees.size()>before ) {
             InsertedFree added = rec.frees.get(rec.frees.size()-1);
             if( added.status.equals("INSERTED") ) byEdge.put(key, added);
@@ -3203,6 +3293,170 @@ public final class CpaFreeInsert {
         rec.frees.add(f);
     }
 
+    // ---- shared-free audit -------------------------------------------
+    //
+    // Own-pointer preference (ownPtrIfMerged) splits the sharing
+    // that is placeable per object. What remains shared is sound
+    // only if the credited sites cannot co-exist at the free: one
+    // execution of free(merged) reclaims exactly one object, so if
+    // two credited objects can both be live there, at least one is
+    // uncovered no matter which one the value denotes -- and
+    // crediting both is the false pass this audit exists to kill.
+    // Co-existence is judged conservatively (a false SHARED-FREE
+    // failure is honest; a false pass is not):
+    //   - one site definitely allocated at the free (its allocation
+    //     block dominates the free block) and the other may have
+    //     allocated on some path to the free, or
+    //   - both allocations in one function with one dominating the
+    //     other (or the same block): whenever the dominated site
+    //     allocated, the other already had -- this catches two
+    //     sites allocated together inside one branch, neither of
+    //     which dominates the join free, and two sites in one
+    //     factory where only one object is returned.
+    // Exclusive-branch Phi arms satisfy neither (neither allocation
+    // dominates the other or the join), and factory sites in
+    // different functions satisfy neither, so the sound sharing
+    // those cases rely on is untouched.
+    //
+    // The second rule covers the partial split own-pointer
+    // preference can create: site A now frees its own pointer,
+    // site B still frees the merged value, and that value may
+    // denote A's object -- a double free on exactly the paths
+    // where it does, so B's free cannot be credited as covering B
+    // while A co-exists and is separately freed: the pass cannot
+    // prove the value denotes B rather than A. (Restricted to A
+    // having an own-pointer free, so a
+    // merged value whose points-to merely over-approximates a
+    // site covered some other way does not trip it.)
+
+    /** Site nid -> SHARED-FREE totality failure text. Computed by
+     *  auditSharedFrees on the pre-checkpoint CFG views (dominance
+     *  and reachability are insertion-time facts; checkTotality
+     *  rebuilds _succ over the transformed graph). */
+    private final Map<Integer,String> _sharedFreeFailures = new HashMap<>();
+
+    private CFGNode allocBlockOf(SiteRecord rec) {
+        return cfgOf((NewNode)rec.decision.site);
+    }
+
+    /** Can objects of both sites be live at freeBlock? See the
+     *  audit comment above for the two shapes and why they are
+     *  stated this way. */
+    private boolean mayCoExist(SiteRecord a, SiteRecord b, CFGNode freeBlock) {
+        CFGNode ab = allocBlockOf(a), bb = allocBlockOf(b);
+        if( ab==null || bb==null || freeBlock==null ) return false;
+        boolean aDefinite = dominates(ab, freeBlock);
+        boolean bDefinite = dominates(bb, freeBlock);
+        if( aDefinite && reaches(bb, freeBlock) ) return true;
+        if( bDefinite && reaches(ab, freeBlock) ) return true;
+        if( funOf(ab)!=null && funOf(ab)==funOf(bb)
+                && (ab==bb || dominates(ab, bb) || dominates(bb, ab))
+                && reaches(ab, freeBlock) && reaches(bb, freeBlock) )
+            return true;
+        return false;
+    }
+
+    private void auditSharedFrees() {
+        // FreeNode -> credited site records (one entry per site;
+        // alias records for advanced frees name the same site).
+        Map<FreeNode,Map<SiteRecord,InsertedFree>> byFree = new IdentityHashMap<>();
+        Map<PointsTo.Site,SiteRecord> bySite = new IdentityHashMap<>();
+        // Sites with an own-pointer free: a free whose pointer
+        // points to exactly that site, so that object is definitely
+        // reclaimed by that free on paths reaching it.
+        Set<SiteRecord> ownFreed = Collections.newSetFromMap(new IdentityHashMap<>());
+        for( SiteRecord rec : _sites ) {
+            if( rec.site!=null ) bySite.put(rec.site, rec);
+            for( InsertedFree f : rec.frees ) {
+                if( !f.status.equals("INSERTED") || f.free==null || f.oldInstance )
+                    continue;
+                byFree.computeIfAbsent(f.free, k -> new IdentityHashMap<>())
+                      .putIfAbsent(rec, f);
+                if( f.ptr!=null ) {
+                    PointsTo.Points p = _code._allocation._pointsTo.getPts(f.ptr);
+                    if( p!=null && p._sites.size()==1 && p._sites.contains(rec.site) )
+                        ownFreed.add(rec);
+                }
+            }
+        }
+        for( var e : byFree.entrySet() ) {
+            FreeNode free = e.getKey();
+            List<SiteRecord> owners = new ArrayList<>(e.getValue().keySet());
+            InsertedFree sample = e.getValue().values().iterator().next();
+            // The free's block from its CTRL input, never cfgOf(free):
+            // cfgOf walks every input, and the pointer input leads
+            // into whichever branch arm defined the merged value --
+            // a block the other site's allocation cannot reach, which
+            // would make co-existing sites look exclusive.
+            Node ctrl = free.in(0);
+            // Through any chain of earlier inserted frees at the
+            // same point (their ctrlOut is this free's ctrl) to the
+            // original control node: a chained free's ctrl is a
+            // CProj of a CallEnd of a FreeNode, none of which is a
+            // block in _succ, so dominance/reachability against it
+            // would vacuously fail.
+            while( true ) {
+                if( ctrl instanceof CProjNode cp
+                        && cp.in(0) instanceof CallEndNode ce
+                        && ce.in(0) instanceof FreeNode f ) ctrl = f.in(0);
+                else if( ctrl instanceof CallEndNode ce
+                        && ce.in(0) instanceof FreeNode f ) ctrl = f.in(0);
+                else break;
+            }
+            if( ctrl instanceof CProjNode cp ) ctrl = cp.in(0);
+            CFGNode freeBlock = ctrl instanceof CFGNode c ? headOf(c) : null;
+            String where = "free of merged value #"
+                + (sample.ptr==null ? -1 : sample.ptr._nid)
+                + " at edge " + sample.edge;
+            if( System.getenv("CPA_DEBUG")!=null )
+                System.err.println("CPA_DEBUG auditSharedFrees free#"+free._nid
+                    +" owners="+owners.stream().map(r -> r.decision.site._nid).toList()
+                    +" ptr=#"+(sample.ptr==null ? -1 : sample.ptr._nid)
+                    +" ptrPts="+(sample.ptr==null ? null
+                        : _code._allocation._pointsTo.getPts(sample.ptr))
+                    +" freeBlock=#"+(freeBlock==null ? -1 : freeBlock._nid)
+                    +" ownFreed="+ownFreed.stream().map(r -> r.decision.site._nid).toList());
+            // Rule 1: one free credited to co-existing sites.
+            for( int i=0; i<owners.size(); i++ )
+                for( int j=i+1; j<owners.size(); j++ ) {
+                    SiteRecord a = owners.get(i), b = owners.get(j);
+                    if( !mayCoExist(a, b, freeBlock) ) continue;
+                    String msg = "SHARED-FREE: one " + where
+                        + " is credited to co-existing sites new#"
+                        + a.decision.site._nid + " and new#"
+                        + b.decision.site._nid
+                        + "; freeing the merged value reclaims one object,"
+                        + " so the other is uncovered (per-object free not"
+                        + " placeable for at least one of them)";
+                    _sharedFreeFailures.putIfAbsent(a.decision.site._nid, msg);
+                    _sharedFreeFailures.putIfAbsent(b.decision.site._nid, msg);
+                }
+            // Rule 2: partial split -- this merged free may denote
+            // a co-existing site that already has its own free.
+            if( sample.ptr==null ) continue;
+            PointsTo.Points pts = _code._allocation._pointsTo.getPts(sample.ptr);
+            if( pts==null || pts._sites.size()<2 ) continue;
+            for( PointsTo.Site s : pts._sites ) {
+                SiteRecord other = bySite.get(s);
+                if( other==null || owners.contains(other)
+                        || !ownFreed.contains(other) ) continue;
+                for( SiteRecord owner : owners ) {
+                    if( !mayCoExist(owner, other, freeBlock) ) continue;
+                    _sharedFreeFailures.putIfAbsent(owner.decision.site._nid,
+                        "SHARED-FREE: " + where + " may denote new#"
+                        + other.decision.site._nid
+                        + ", which co-exists with new#"
+                        + owner.decision.site._nid
+                        + " and already has its own inserted free; crediting"
+                        + " this free to new#" + owner.decision.site._nid
+                        + " risks freeing new#" + other.decision.site._nid
+                        + " twice and leaving new#" + owner.decision.site._nid
+                        + " uncovered (per-object free not placeable for it)");
+                }
+            }
+        }
+    }
+
     // ---- totality checker --------------------------------------------
 
     private TotalityResult checkTotality() {
@@ -3232,6 +3486,18 @@ public final class CpaFreeInsert {
             // away (only a non-retention proof for the boundary could).
             if( "RETAINED".equals(rec.status) ) {
                 t.fail(label, "RETAINED: no free inserted; " + rec.decision.reason);
+                continue;
+            }
+            // Shared-free audit: the covering free this site was
+            // credited with cannot cover every object credited to
+            // it (or may re-free a co-existing site's object), so
+            // coverage by that free is not evidence of totality.
+            // Named failure, checked before the factory branch for
+            // the same reason: a factory site's shared call-result
+            // free is exactly where this accounting used to pass.
+            String sharedFree = _sharedFreeFailures.get(nnn._nid);
+            if( sharedFree!=null ) {
+                t.fail(label, sharedFree);
                 continue;
             }
             // Factory-returned site: checked per call-result value, not
@@ -3568,6 +3834,7 @@ public final class CpaFreeInsert {
             String kind;
             String detail = verdict;
             if( verdict.startsWith("RETAINED") ) kind = "RETAINED";
+            else if( verdict.startsWith("SHARED-FREE") ) kind = "SHARED_FREE";
             else if( verdict.contains("LOOP-INSTANCE") ) kind = "LOOP_INSTANCE";
             else if( verdict.contains("FREE-BEFORE-USE") ) kind = "FREE_BEFORE_USE";
             else if( verdict.contains("DOUBLE-FREE") ) kind = "DOUBLE_FREE";
@@ -3638,9 +3905,11 @@ public final class CpaFreeInsert {
                 // it where the value actually dies.
                 refs.crossFun.add(c.siteNid());
             }
-            default -> { /* DOUBLE_FREE, RETAINED, OTHER: no targeted refinement.
-                            RETAINED in particular must never be refined into a
-                            free -- only a non-retention proof could do that. */ }
+            default -> { /* DOUBLE_FREE, RETAINED, SHARED_FREE, OTHER: no targeted
+                            refinement. RETAINED in particular must never be
+                            refined into a free -- only a non-retention proof
+                            could do that; SHARED_FREE likewise needs a
+                            per-object placement proof, not a knob. */ }
             }
         }
         return refs;
